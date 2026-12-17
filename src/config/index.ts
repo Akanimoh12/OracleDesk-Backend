@@ -750,6 +750,10 @@ export const envObjectSchema = z
     TRADER_STALE_ABORT_COUNT: z.string().default('3').transform(Number).pipe(z.number().int().min(1)),
     /** Maximum concurrent market analyses; keep at one unless the environment is concurrency-safe. */
     TRADER_MARKET_CONCURRENCY: z.string().default('1').transform(Number).pipe(z.number().int().min(1).max(16)),
+    /** Public portfolio positions are listed only once their opening trade is this old (#457). */
+    PUBLIC_PORTFOLIO_DELAY_SECONDS: z.string().default('3600').transform(Number).pipe(z.number().int().min(0)),
+    /** How long a PENDING buy with no outbox row yet still counts as in flight (#455). */
+    TRADER_INFLIGHT_GRACE_MS: z.string().default('120000').transform(Number).pipe(z.number().int().min(0)),
     /** Per-market analysis deadline in milliseconds. */
     TRADER_MARKET_DEADLINE_MS: z.string().default('30000').transform(Number).pipe(z.number().int().positive()),
     // ── Market-core TWAP and breakers (#292) ──────────────────────────────

@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import { requireAuth, requirePermission, requireStepUp } from '../middlewares/auth.middleware';
+import { cachePolicy } from '../middlewares/cache.middleware';
+import { getPortfolio, getPositions } from '../controllers/portfolio.controller';
 import {
   ackDispute,
   ackSpecCompat,
@@ -75,6 +77,9 @@ router.get('/agent-decisions/cycles/:cycleId', requirePermission('admin.read'), 
 router.post('/agents/:agent/pause', requirePermission('agents.manage'), pauseAgentControl);
 router.post('/agents/:agent/resume', requirePermission('agents.manage'), resumeAgentControl);
 router.get('/status', requirePermission('admin.read'), getSystemStatus);
+// Live, un-delayed portfolio detail (#457); the public routes serve a delayed view.
+router.get('/portfolio', requirePermission('admin.read'), cachePolicy({ kind: 'no-store' }), getPortfolio);
+router.get('/portfolio/positions', requirePermission('admin.read'), cachePolicy({ kind: 'no-store' }), getPositions);
 router.get('/crons/:job/runs', requirePermission('admin.read'), getCronRuns);
 router.get('/fees', requirePermission('admin.read'), getChainFeesReport);
 router.get('/execution-quality', requirePermission('admin.read'), getExecutionQuality);

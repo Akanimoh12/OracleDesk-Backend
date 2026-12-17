@@ -8,6 +8,7 @@ import { readTreasuryBudget } from '../services/treasury-budget.service';
 import { toDisplayUsdc } from '../lib/amounts';
 import { logger } from '../lib/logger';
 import { freshnessMeta } from '../lib/freshness';
+import { publicPositions } from '../services/public-portfolio.service';
 
 /**
  * GET /portfolio
@@ -112,6 +113,17 @@ export async function getPositions(req: Request, res: Response): Promise<void> {
   // controls use the latter.
   const rows = positions.map(({ exits, ...position }) => ({ ...position, lastExit: exits[0] ?? null }));
   sendSuccess(res, rows, 200, buildPaginationMeta(page, limit, total) as any);
+}
+
+/**
+ * GET /portfolio/positions (public)
+ * Delayed view: only positions whose opening trade is older than
+ * PUBLIC_PORTFOLIO_DELAY_SECONDS, without model outputs or exit detail (#457).
+ * Live detail is GET /admin/portfolio/positions.
+ */
+export async function getPublicPositions(req: Request, res: Response): Promise<void> {
+  const { rows, total, page, limit, meta } = await publicPositions(req.query as any);
+  sendSuccess(res, rows, 200, { ...(buildPaginationMeta(page, limit, total) as any), ...meta });
 }
 
 /**

@@ -33,7 +33,7 @@ import { RedisUnavailableError, getRedis, releaseLock, renewLock } from '../../l
 import { readClients, rpcServer } from './clients';
 import { contractErrorName } from './errors';
 import { FeeBumpCapExceeded, buildFeeBump, innerInclusionPerOp, planBump } from './fee-bump';
-import { FeeSpendBudgetExceeded, releaseSpend, reserveSpend, settleSpend } from './fee-spend';
+import { FeeSpendBudgetExceeded, releaseSpend, reserveSpend, settleLanded } from './fee-spend';
 import type { OperationClass } from './fees';
 import { decideExpiry, type ExpiryDecision } from './timebounds';
 
@@ -75,12 +75,6 @@ export interface ChainTransactionRow {
   error: string | null;
   handledAt: Date | null;
   updatedAt?: Date;
-}
-
-async function settleBumpReservations(row: ChainTransactionRow, amount: bigint): Promise<void> {
-  for (const envelope of Array.isArray(row.feeBumpEnvelopes) ? row.feeBumpEnvelopes as Array<{ reservationId?: string; reservedAmount?: string }> : []) {
-    if (envelope.reservationId) await settleSpend(envelope.reservationId, envelope.reservedAmount ? BigInt(envelope.reservedAmount) : amount).catch((err) => logger.warn({ err, reservationId: envelope.reservationId }, 'outbox: could not settle bump reservation'));
-  }
 }
 
 async function releaseBumpReservations(row: ChainTransactionRow): Promise<void> {
@@ -743,8 +737,7 @@ export async function recoverRow(
         },
       );
       if (moved) {
-        await settleSpend(moved.id, BigInt((anyResp as any).feeCharged ?? (row.innerFee ?? '0'))).catch((err) => logger.warn({ err, outboxId: moved.id }, 'outbox: could not settle fee reservation'));
-        await settleBumpReservations(row, BigInt((anyResp as any).feeCharged ?? (row.innerFee ?? '0')));
+        await settleLanded(row, landed.hash, BigInt((anyResp as any).feeCharged ?? (row.innerFee ?? '0'))).catch((err) => logger.warn({ err, outboxId: moved.id }, 'outbox: could not settle fee reservation'));
         stats.resolved++;
         stats.handled++;
       }
@@ -980,7 +973,7 @@ async function bumpRow(
         withTimeout('rpc-confirm', () => server.getTransaction(row.hash!)),
       );
       if (recheck.status === 'SUCCESS' || recheck.status === 'FAILED') {
-        if (recheck.status === 'SUCCESS') await settleBumpReservations(row, BigInt((recheck as any).feeCharged ?? outer.fee));
+        if (recheck.status === 'SUCCESS') await settleLanded(row, row.hash, BigInt((recheck as any).feeCharged ?? outer.fee)).catch((err) => logger.warn({ err, outboxId: row.id }, 'outbox: could not settle fee reservation'));
         else await releaseBumpReservations(row);
         const value = recheck.status === 'SUCCESS' ? parseReturnValue(row, (recheck as { returnValue?: unknown }).returnValue) : undefined;
         await completeOutboxRow(

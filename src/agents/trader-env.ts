@@ -37,6 +37,7 @@ import {
   type TreasuryBudget,
 } from '../services/treasury-budget.service';
 import type { SizingRecord } from './trader-policy';
+import { readInflightExposure, type InflightExposure } from '../services/inflight-exposure.service';
 import { recordDrawdownPause, utcStartOfDay, type DrawdownEvaluation } from '../services/hedging.service';
 import type {
   AggregatedSignals,
@@ -156,6 +157,8 @@ export interface TraderEnv {
   marketExposure(marketId: string): Promise<MarketExposure>;
   openPositions(): Promise<PositionView[]>;
   hasOpenPosition(marketId: string): Promise<boolean>;
+  /** PENDING buys not yet resolved by the outbox (#455); read once per cycle. Optional for envs with no chain (backtest). */
+  inflight?(): Promise<InflightExposure>;
   candidateMarkets(now: Date, filter: { minLiquidity: number; horizonDays: number }): Promise<MarketView[]>;
   signals(now: Date, signal?: AbortSignal): Promise<AggregatedSignals>;
   /** P&L of positions closed since `t`, for the daily drawdown check. */
@@ -256,6 +259,10 @@ export function prodTraderEnv(): TraderEnv {
 
     async hasOpenPosition(marketId) {
       return Boolean(await prisma.position.findFirst({ where: { marketId, status: 'OPEN' } }));
+    },
+
+    async inflight() {
+      return readInflightExposure(clockNow());
     },
 
     async candidateMarkets(now, { minLiquidity, horizonDays }) {
