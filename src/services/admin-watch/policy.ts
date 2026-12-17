@@ -4,11 +4,34 @@ export type AdminSeverity = 'info' | 'pause' | 'critical';
 export interface AdminActionInput { contract: string; functionName?: string; topic?: string; matchedOperation?: boolean; }
 export interface AdminActionDecision { severity: AdminSeverity; scopes: ControlScope[]; source: PauseSource; reason: string; }
 
-const rules: Array<{ contract: string; names: string[]; severity: AdminSeverity; scopes: ControlScope[] }> = [
-  { contract: 'treasury', names: ['withdraw', 'deposit', 'set_paused', 'WithdrawPaid', 'EmergencyWithdrawn'], severity: 'critical', scopes: ['ALL'] },
-  { contract: 'market-core', names: ['set_resolver', 'set_treasury', 'set_default_fee_bps', 'ResolverChanged', 'TreasuryChanged', 'SuccessorSet'], severity: 'critical', scopes: ['ALL'] },
-  { contract: 'registry', names: ['unregister_agent'], severity: 'critical', scopes: ['MARKET_MAKER'] },
+interface Rule { contract: string; severity: AdminSeverity; scopes: ControlScope[]; names: string[]; }
+
+// Contract names match the indexer, event names match the generated specs.
+const rules: Rule[] = [
+  { contract: 'marketCore', severity: 'critical', scopes: ['ALL'], names: ['TreasuryChanged', 'ResolverChanged', 'AdminTransferred'] },
+  { contract: 'marketCore', severity: 'pause', scopes: ['ALL'], names: ['ResolverProposed', 'AdminTransferProposed'] },
+  { contract: 'marketCore', severity: 'pause', scopes: ['MARKET_MAKER'], names: ['TreasuryProposed', 'ProtocolFeeShareChanged', 'CollateralEnabledSet'] },
+  { contract: 'treasury', severity: 'critical', scopes: ['ALL'], names: ['SuccessorSet', 'AgentRemoved', 'AgentHalted'] },
+  {
+    contract: 'treasury',
+    severity: 'pause',
+    scopes: ['ALL'],
+    names: [
+      'ConfigExecuted', 'ConfigDelaySet', 'AgentPolicySet', 'PricePolicySet', 'ModeChanged',
+      'YieldVenueSet', 'AdminOpExecuted', 'DrawdownConfigSet', 'CorrelationCapsExecuted',
+    ],
+  },
+  { contract: 'treasury', severity: 'pause', scopes: ['MARKET_MAKER'], names: ['CreationPolicyUpdated', 'ResolvabilityPolicySet'] },
+  // Ordinary depositor flows. They must never pause the agents.
+  { contract: 'treasury', severity: 'info', scopes: [], names: ['WithdrawPaid', 'EmergencyWithdrawn'] },
+  { contract: 'resolver', severity: 'critical', scopes: ['ALL'], names: ['AdminTransferred'] },
+  { contract: 'resolver', severity: 'pause', scopes: ['ALL'], names: ['AdminTransferProposed'] },
+  { contract: 'reasoningRegistry', severity: 'critical', scopes: ['ALL'], names: ['AdminTransferred'] },
+  { contract: 'reasoningRegistry', severity: 'pause', scopes: ['ALL'], names: ['AdminTransferProposed'] },
 ];
+
+/** Events that only matter when the named agent is one of ours. */
+export const OWN_AGENT_EVENTS: ReadonlySet<string> = new Set(['AgentRemoved', 'AgentHalted']);
 
 export function classifyAdminAction(input: AdminActionInput): AdminActionDecision | null {
   const name = input.functionName ?? input.topic;
