@@ -794,6 +794,11 @@ export const envObjectSchema = z
     // A source is re-fetched once its last successful fetch is older than this.
     SIGNAL_REFRESH_MINUTES: z.string().default('15').transform(Number)
       .pipe(z.number().int().min(1).max(24 * 60)),
+    // Single-flight refresh and failure backoff (#470).
+    SIGNAL_REFRESH_LEASE_MS: z.string().default('30000').transform(Number).pipe(z.number().int().min(1000)),
+    SIGNAL_REFRESH_WAIT_MS: z.string().default('10000').transform(Number).pipe(z.number().int().min(0)),
+    SIGNAL_BACKOFF_BASE_MS: z.string().default('60000').transform(Number).pipe(z.number().int().min(1000)),
+    SIGNAL_BACKOFF_MAX_MS: z.string().default('3600000').transform(Number).pipe(z.number().int().min(1000)),
     // Raw provider payloads are deleted after this many days.
     SIGNAL_RAW_RETENTION_DAYS: z.string().default('7').transform(Number)
       .pipe(z.number().int().min(1).max(365)),

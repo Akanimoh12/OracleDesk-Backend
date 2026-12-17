@@ -34,6 +34,7 @@ import { printable } from './chain.service';
 import { priceYesBps } from '../generated/fpmm';
 import { withTimeout, deadline } from '../lib/resilience';
 import { applyMarketFinality } from './market-finality';
+import { writeAgentLog } from '../lib/agent-log';
 import { notifyUser } from '../lib/socket-auth';
 
 export type EventSource = Pick<rpc.Server, 'getEvents' | 'getHealth'>;
@@ -272,7 +273,18 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
     const outcome = outcomeTag(p.outcome); // null: the market was voided
     const market = await prisma.market.findUnique({ where: { onChainMarketId }, select: { id: true } });
     if (!market) return;
-    await applyMarketFinality(market.id, outcome, new Date(event.ledgerClosedAt), event.ledger);
+    const result = await applyMarketFinality(market.id, outcome, new Date(event.ledgerClosedAt), event.ledger, 'EVENT');
+    if (result === 'CONFLICT') {
+      // The event contradicts a reconciler repair; nothing was changed. Never pick a side silently.
+      logger.error({ marketId: market.id, ledger: event.ledger }, 'FINALITY_OUTCOME_CONFLICT');
+      await writeAgentLog({
+        agentType: 'MARKET_MAKER',
+        level: 'ERROR',
+        action: 'FINALITY_OUTCOME_CONFLICT',
+        marketId: market.id,
+        data: { ledger: event.ledger, eventOutcome: outcome },
+      }).catch(() => undefined);
+    }
     return;
   }
 

@@ -17,6 +17,8 @@ export interface RouteEntry {
   path: string;
   middlewares: string[];
   handler: string;
+  /** Request schemas attached by validate() (#464); absent when the route has none. */
+  schemas?: { body?: unknown; query?: unknown; params?: unknown };
 }
 
 export function instrumentMounts(): void {
@@ -55,12 +57,15 @@ function walk(stack: any[], prefix: string, inherited: string[], out: RouteEntry
         throw new Error('route-surface: non-string route path is not supported; decide how to snapshot it');
       }
       const names: string[] = route.stack.map((l: any) => nameOf(l.handle));
+      const schemaLayer = route.stack.find((l: any) => l.handle?.[Symbol.for('oracledesk.routeSchemas')]);
+      const schemas = schemaLayer?.handle[Symbol.for('oracledesk.routeSchemas')];
       for (const method of Object.keys(route.methods).filter((m) => route.methods[m])) {
         out.push({
           method: method === '_all' ? 'ALL' : method.toUpperCase(),
           path: join(prefix, route.path),
           middlewares: [...chain, ...names.slice(0, -1)],
           handler: names.at(-1) ?? '<none>',
+          ...(schemas ? { schemas } : {}),
         });
       }
     } else if (layer.handle?.stack) {

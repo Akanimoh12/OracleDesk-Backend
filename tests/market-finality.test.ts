@@ -29,7 +29,7 @@ test('market finality settles a position using raw shares and collateral', async
   (prisma.$transaction as any) = async (arg: any) => (typeof arg === 'function' ? arg(prisma) : Promise.all(arg));
 
   try {
-    assert.equal(await applyMarketFinality('market-1', 'Yes', new Date(), 42), true);
+    assert.equal(await applyMarketFinality('market-1', 'Yes', new Date(), 42), 'APPLIED');
     assert.equal(updates.length, 1);
     assert.equal(updates[0].where.id, 'position-1');
     assert.equal(updates[0].data.sharesRaw, '0');
