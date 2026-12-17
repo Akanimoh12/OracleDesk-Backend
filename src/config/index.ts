@@ -629,6 +629,9 @@ export const envObjectSchema = z
     // Forecasting LLM calls per trader cycle (samples included).
     FORECAST_MAX_LLM_CALLS_PER_CYCLE: z.string().default('10').transform(Number)
       .pipe(z.number().int().min(0).max(500)),
+    // Largest share of the ensemble the LLM may take on a Reflector price market (#458).
+    FORECAST_PRICE_LLM_MAX_WEIGHT: z.string().default('0.25').transform(Number)
+      .pipe(z.number().min(0.01).max(0.9)),
     // A forecast is reused while the market and its relevant signals are unchanged.
     FORECAST_CACHE_TTL_HOURS: z.string().default('6').transform(Number)
       .pipe(z.number().positive().max(72)),

@@ -114,6 +114,16 @@ export interface ForecastInput {
   /** The pinned question document, only after its hash verified; fields whitelisted. */
   questionDoc: Record<string, unknown> | null;
   signals: Array<{ id?: string; source: string; title: string; publishedAt: string; url?: string | null }>;
+  /** The market's Reflector price spec, when it resolves from the feed (#458). */
+  priceSpec?: {
+    kind: 'price' | 'price_scaled';
+    reflector: string;
+    asset: { kind: 'stellar'; address: string } | { kind: 'other'; symbol: string };
+    threshold: string;
+    thresholdDecimals?: number;
+    direction: 'Above' | 'AtOrAbove' | 'Below' | 'AtOrBelow';
+    maxStaleness: number;
+  };
   now: Date;
 }
 
