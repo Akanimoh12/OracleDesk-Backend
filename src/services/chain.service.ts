@@ -23,11 +23,15 @@ import { CONTRACTS } from '../config/contracts';
 import { logger } from '../lib/logger';
 import { agentClients, agentKeypair, agentSigner, signerFor, readClients } from './stellar/clients';
 import { ChainError, ChainPendingError, TransactionError, contractErrorName, ArchivedEntryError } from './stellar/errors';
+import { releaseSpend, settleLanded } from './stellar/fee-spend';
 import {
+  completeOutboxRow,
   parseReturnValue,
   prismaOutboxStore,
+  releaseBumpReservations,
   runCompletionHandler,
   type ChainTransactionRow,
+  type OutboxStatus,
   type OutboxStore,
 } from './stellar/outbox';
 import { SequenceLockLost, rebuildWithSequence, withSourceAccount } from './stellar/sequence';
@@ -853,18 +857,47 @@ async function attemptWrite<T>(
     const ambiguous =
       (err instanceof ChainWriteFailure && err.failure.submitted) || err instanceof ChainPendingError || err instanceof ExpiredError;
     if (!ambiguous && outboxRow) {
-      await store
-        .transition((outboxRow as ChainTransactionRow).id, ['BUILT', 'SIGNED'], 'FAILED', {
-          error: err instanceof Error ? err.message : String(err),
-          handledAt: new Date(),
-        })
-        .catch(() => undefined);
+      await finishFailedRow(store, outboxRow as ChainTransactionRow, ['BUILT', 'SIGNED'], 'FAILED', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
     throw err;
   }
 }
 
 
+
+/**
+ * Finishes a row whose failure the live caller reports or rebuilds itself. A
+ * landed transaction settles the fee it was charged; anything else releases.
+ */
+async function finishFailedRow(
+  store: OutboxStore,
+  row: ChainTransactionRow,
+  from: OutboxStatus[],
+  to: 'FAILED' | 'EXPIRED',
+  patch: Partial<ChainTransactionRow> & { error: string },
+  charged?: { hash: string; fee: bigint },
+): Promise<void> {
+  try {
+    const moved = await completeOutboxRow(
+      row,
+      { status: to, error: patch.error, txHash: row.hash },
+      { transition: { from, to, patch }, domain: 'caller', store },
+    );
+    // Null means another path finished the row and owns its fees.
+    if (!moved) return;
+    if (charged) {
+      await settleLanded(moved, charged.hash, charged.fee);
+    } else {
+      await releaseSpend(moved.id);
+      await releaseBumpReservations(moved);
+    }
+  } catch (err) {
+    // The caller's own error must still surface; the worker picks the row up.
+    logger.warn({ err: err instanceof Error ? err.message : err, outboxId: row.id }, 'could not finish outbox row');
+  }
+}
 
 /**
  * Maps a sendTransaction response onto the outbox state machine (#35):
@@ -883,12 +916,7 @@ async function acceptSend(
   const status = sendRes?.status ?? sendRes?.sendTransactionResponse?.status;
   if (status === 'ERROR') {
     const failure = classifyFailure({ contract, send: sendRes });
-    await store
-      .transition(row.id, ['SIGNED'], 'FAILED', {
-        error: failure.txCode ?? failure.class,
-        handledAt: new Date(),
-      })
-      .catch(() => undefined);
+    await finishFailedRow(store, row, ['SIGNED'], 'FAILED', { error: failure.txCode ?? failure.class });
     throw new ChainWriteFailure(
       { ...failure, txHash: failure.txHash ?? txHash },
       new Error(`sendTransaction returned ERROR (${failure.txCode ?? failure.class})`),
@@ -1017,17 +1045,16 @@ async function confirmSubmitted<T>(c: ConfirmInput<T>): Promise<WriteResult<T>> 
         await submissionRecord('EXPIRED');
         // The live caller's expiry handling (#42 rebuild) stands in for the
         // completion handler, so the row is marked handled.
-        await store
-          .transition(outboxRow.id, ['SUBMITTED'], 'EXPIRED', {
-            error: 'expired without inclusion',
-            handledAt: new Date(),
-          })
-          .catch(() => undefined);
+        await finishFailedRow(store, outboxRow, ['SUBMITTED'], 'EXPIRED', { error: 'expired without inclusion' });
         throw new ExpiredError(`Transaction ${finalHash} expired without inclusion`, attemptId, finalHash);
       }
 
       if (decision === 'UNKNOWN') {
         await submissionRecord('UNKNOWN');
+        // Recorded on the row, which stays in flight for the recovery worker.
+        await store
+          .recordError(outboxRow.id, 'outcome unknown: beyond RPC retention window')
+          .catch(() => undefined);
         throw new ChainError(
           `Transaction ${finalHash} outcome is unknown (beyond RPC retention window)`,
           null,
@@ -1056,14 +1083,14 @@ async function confirmSubmitted<T>(c: ConfirmInput<T>): Promise<WriteResult<T>> 
     await submissionRecord('FAILED');
     const errName = contractErrorName(contract, confirmedTx);
     // The live caller's error path stands in for the completion handler.
-    await store
-      .transition(outboxRow.id, ['SUBMITTED'], 'FAILED', {
-        landedHash: finalHash,
-        ledger: (confirmedTx as any)?.ledger ?? null,
-        error: errName ?? 'failed on-chain',
-        handledAt: new Date(),
-      })
-      .catch(() => undefined);
+    await finishFailedRow(
+      store,
+      outboxRow,
+      ['SUBMITTED'],
+      'FAILED',
+      { landedHash: finalHash, ledger: (confirmedTx as any)?.ledger ?? null, error: errName ?? 'failed on-chain' },
+      { hash: finalHash, fee: BigInt((confirmedTx as any)?.feeCharged ?? c.expectedTotal) },
+    );
     throw new ChainError(`${method} failed on-chain: ${errName ?? 'Unknown error'}`, errName, { method, txHash: finalHash });
   }
 
@@ -1072,6 +1099,9 @@ async function confirmSubmitted<T>(c: ConfirmInput<T>): Promise<WriteResult<T>> 
   const feeChargedRaw = (confirmedTx as any)?.feeCharged ?? (sendRes as any)?.feeCharged;
   const feeCharged = feeChargedRaw !== undefined ? BigInt(feeChargedRaw) : c.expectedTotal;
   const liveFeeDetails: FeeDetails = { ...c.feeDetails, feeCharged };
+  await settleLanded(outboxRow, finalHash, feeCharged).catch((err) =>
+    logger.warn({ err: err?.message, txHash: finalHash }, 'Failed to settle fee reservation'),
+  );
 
   await prisma.chainFee
     .upsert({

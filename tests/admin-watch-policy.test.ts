@@ -2,12 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { classifyAdminAction } from '../src/services/admin-watch/policy';
 
-test('unmatched treasury admin actions are critical and pause all scopes', () => {
-  assert.deepEqual(classifyAdminAction({ contract: 'treasury', functionName: 'withdraw' }), {
-    severity: 'critical', scopes: ['ALL'], source: 'chain_admin', reason: 'unexpected treasury.withdraw',
+test('unmatched contract wiring changes are critical and pause all scopes', () => {
+  assert.deepEqual(classifyAdminAction({ contract: 'marketCore', topic: 'TreasuryChanged' }), {
+    severity: 'critical', scopes: ['ALL'], source: 'chain_admin', reason: 'unexpected marketCore.TreasuryChanged',
   });
 });
 
 test('matched console actions are not treated as unexpected', () => {
-  assert.equal(classifyAdminAction({ contract: 'treasury', functionName: 'withdraw', matchedOperation: true }), null);
+  assert.equal(classifyAdminAction({ contract: 'marketCore', topic: 'TreasuryChanged', matchedOperation: true }), null);
+});
+
+test('depositor withdrawals never pause', () => {
+  for (const topic of ['WithdrawPaid', 'EmergencyWithdrawn']) {
+    const decision = classifyAdminAction({ contract: 'treasury', topic });
+    assert.equal(decision?.severity, 'info');
+    assert.deepEqual(decision?.scopes, []);
+  }
 });

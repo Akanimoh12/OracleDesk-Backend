@@ -14,6 +14,7 @@ import { config } from '../src/config';
 
 import { planStart, CURSOR_ID, backfillEvents } from '../src/services/indexer.service';
 import { isTainted, openGaps } from '../src/services/indexer/gaps';
+import { clearIndexerStateCache } from '../src/services/indexer/state';
 import { prisma } from '../src/lib/prisma';
 import type { IndexerGap } from '@prisma/client';
 
@@ -265,6 +266,7 @@ test('indexer-gaps: admin API endpoints enforce authentication and RBAC', async 
 test('indexer-gaps: serializeMarket surfaces indexerStale based on open gaps', async () => {
   await withServer(async (base) => {
     // 1. With open gaps -> indexerStale: true
+    clearIndexerStateCache();
     (prisma.indexerGap as any).findMany = async () => [
       {
         id: 'gap-open',
@@ -293,6 +295,7 @@ test('indexer-gaps: serializeMarket surfaces indexerStale based on open gaps', a
 
     // 2. Without open gaps -> indexerStale: false
     (prisma.indexerGap as any).findMany = async () => [];
+    clearIndexerStateCache();
     const resClean = await fetch(`${base}/api/v1/markets/market-fresh`);
     assert.equal(resClean.status, 200);
     const bodyClean = await resClean.json();

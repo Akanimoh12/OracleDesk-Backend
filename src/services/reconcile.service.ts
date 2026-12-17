@@ -17,6 +17,7 @@ import {
   type EventSource,
 } from './indexer.service';
 import type { verifyUsdcTransfer } from './payment-verification.service';
+import { priceAt } from './pricing';
 
 export const REWIND_LEDGERS_DEFAULT = 720;
 
@@ -46,6 +47,8 @@ export interface ReconcileReport {
   };
   specs: { checked: number; missing: string[]; hashMismatch: string[] };
   unclaimedTransfers: Array<{ txHash: string; from: string; amountRaw: string; ledger: number }>;
+  /** Coverage of the transfer scan; an empty list means nothing without it. */
+  scan: { requested: boolean; complete: boolean; pages: number; error: string | null };
 }
 
 export interface ReconcileDeps {
@@ -104,6 +107,45 @@ export function fixtureSource(file: string): EventSource {
   };
 }
 
+const SCAN_PAGE_LIMIT = 200;
+
+/** The daily pass price that applied when the payment was made. */
+async function dailyPassPrice(
+  prisma: PrismaClient,
+  version: number | null | undefined,
+  paidAt: Date | null | undefined,
+): Promise<bigint> {
+  if (version) {
+    const schedule = await prisma.priceSchedule.findUnique({ where: { version } });
+    if (schedule) return BigInt(schedule.dailyPassPriceRaw);
+  }
+  if (paidAt) return (await priceAt(paidAt)).dailyPassPriceRaw;
+  return BigInt(config.DAILY_PASS_PRICE_RAW);
+}
+
+/** Who should have paid whom, and at least how much, for one payment event. */
+async function expectedTransferFor(prisma: PrismaClient, payment: any) {
+  const base = { txHash: payment.txHash, token: CONTRACTS.usdc };
+  if (payment.type === 'REFUND') {
+    const refund = await prisma.refund.findFirst({
+      where: { submittedTxHash: payment.txHash },
+      include: { paymentEvent: true },
+    });
+    if (!refund) throw Object.assign(new Error('refund row missing'), { code: 'REFUND_ROW_MISSING' });
+    return {
+      ...base,
+      from: PAYMENTS_RECIPIENT,
+      to: refund.paymentEvent.fromAddress ?? '',
+      minAmount: BigInt(refund.amountRaw),
+    };
+  }
+  const minAmount =
+    payment.type === 'PER_TRACE'
+      ? BigInt(payment.amountRaw ?? '1')
+      : await dailyPassPrice(prisma, payment.priceScheduleVersion, payment.ledgerCloseTime);
+  return { ...base, from: payment.fromAddress ?? '', to: PAYMENTS_RECIPIENT, minAmount };
+}
+
 export async function reconcile(
   args: Args,
   deps: ReconcileDeps,
@@ -144,14 +186,12 @@ export async function reconcile(
   const confirmed = await prisma.paymentEvent.findMany({ where: { status: 'CONFIRMED' } });
   for (const payment of confirmed) {
     try {
-      await verifyPayment({
-        txHash: payment.txHash,
-        token: CONTRACTS.usdc,
-        from: payment.fromAddress ?? '',
-        to: PAYMENTS_RECIPIENT,
-        minAmount: BigInt(config.DAILY_PASS_PRICE_RAW),
-      });
-      payments.reverified++;
+      const verified = await verifyPayment(await expectedTransferFor(prisma, payment));
+      if (payment.amountRaw && BigInt(payment.amountRaw) !== verified.amount) {
+        payments.failed.push({ txHash: payment.txHash, code: 'AMOUNT_MISMATCH' });
+      } else {
+        payments.reverified++;
+      }
     } catch (err) {
       const code = (err as { code?: string }).code ?? 'PAYMENT_VERIFY_FAILED';
       if (code === 'PAYMENT_NOT_FOUND') payments.unverifiable++;
@@ -175,33 +215,44 @@ export async function reconcile(
   }
 
   const unclaimedTransfers: ReconcileReport['unclaimedTransfers'] = [];
+  const scan = { requested: args.scanTransfers, complete: false, pages: 0, error: null as string | null };
   if (args.scanTransfers) {
+    const filters = [{ type: 'contract' as const, contractIds: [CONTRACTS.usdc] }];
+    let cursor: string | undefined;
     try {
-      const page = await source.getEvents({
-        startLedger: safeLedger,
-        filters: [{ type: 'contract', contractIds: [CONTRACTS.usdc] }],
-        limit: 200,
-      });
-      for (const event of page.events) {
-        const topics = event.topic ?? [];
-        if (topics.length < 3) continue;
-        const name = scValToNative(topics[0]);
-        if (name !== 'transfer') continue;
-        const from = String(scValToNative(topics[1]));
-        const to = String(scValToNative(topics[2]));
-        if (to !== PAYMENTS_RECIPIENT) continue;
-        const amount = scValToNative(event.value);
-        const txHash = event.txHash;
-        const existing = await prisma.paymentEvent.findUnique({ where: { txHash } });
-        const claimed = (prisma as any).paymentClaim?.findFirst
-          ? await (prisma as any).paymentClaim.findFirst({ where: { txHash: txHash.toLowerCase() }, select: { id: true } })
-          : null;
-        if (!existing && !claimed) {
-          unclaimedTransfers.push({ txHash, from, amountRaw: String(amount), ledger: event.ledger });
+      for (;;) {
+        const page = await source.getEvents(
+          cursor
+            ? { cursor, filters, limit: SCAN_PAGE_LIMIT }
+            : { startLedger: safeLedger, filters, limit: SCAN_PAGE_LIMIT },
+        );
+        scan.pages++;
+        for (const event of page.events) {
+          const topics = event.topic ?? [];
+          if (topics.length < 3) continue;
+          const name = scValToNative(topics[0]);
+          if (name !== 'transfer') continue;
+          const from = String(scValToNative(topics[1]));
+          const to = String(scValToNative(topics[2]));
+          if (to !== PAYMENTS_RECIPIENT) continue;
+          const amount = scValToNative(event.value);
+          const txHash = event.txHash;
+          const existing = await prisma.paymentEvent.findUnique({ where: { txHash } });
+          const claimed = (prisma as any).paymentClaim?.findFirst
+            ? await (prisma as any).paymentClaim.findFirst({ where: { txHash: txHash.toLowerCase() }, select: { id: true } })
+            : null;
+          if (!existing && !claimed) {
+            unclaimedTransfers.push({ txHash, from, amountRaw: String(amount), ledger: event.ledger });
+          }
         }
+        const last = page.events[page.events.length - 1];
+        if (page.events.length < SCAN_PAGE_LIMIT || (last && last.ledger >= health.latestLedger)) break;
+        if (!page.cursor || page.cursor === cursor) throw new Error('getEvents cursor did not advance');
+        cursor = page.cursor;
       }
-    } catch {
-      // Scanning is best-effort; a retention gap is reported separately.
+      scan.complete = true;
+    } catch (err) {
+      scan.error = err instanceof Error ? err.message : String(err);
     }
   }
 
@@ -218,6 +269,7 @@ export async function reconcile(
     payments,
     specs,
     unclaimedTransfers,
+    scan,
   };
 }
 

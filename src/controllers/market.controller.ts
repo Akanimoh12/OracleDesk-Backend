@@ -23,7 +23,7 @@ import {
 import { AppError } from '../middlewares/error.middleware';
 import { assertAgentActive } from '../services/agent-controls.service';
 import { freshnessMeta } from '../lib/freshness';
-import { openGaps, isTainted } from '../services/indexer/gaps';
+import { readIndexerState, type IndexerState } from '../services/indexer/state';
 
 
 const jobTracker: Map<string, JobRecord> = new Map();
@@ -138,8 +138,8 @@ export async function listMarkets(
     prisma.market.count({ where }),
   ]);
 
-  const gaps = await openGaps().catch(() => []);
-  const indexerStale = isTainted(gaps);
+  const state: IndexerState = res.locals.indexerState ?? (await readIndexerState());
+  const indexerStale = state.indexerStale;
 
   sendSuccess(
     res,
@@ -148,6 +148,7 @@ export async function listMarkets(
     { ...(buildPaginationMeta(page, limit, total) as any), ...(await freshnessMeta(
       'indexed',
       markets.reduce<number | null>((min, market) => market.chainSyncedLedger === null ? min : min === null ? market.chainSyncedLedger : Math.min(min, market.chainSyncedLedger), null),
+      state.indexer,
     )) },
   );
 }
@@ -176,10 +177,10 @@ export async function getMarket(
     return;
   }
 
-  const gaps = await openGaps().catch(() => []);
-  const indexerStale = isTainted(gaps);
+  const state: IndexerState = res.locals.indexerState ?? (await readIndexerState());
+  const indexerStale = state.indexerStale;
 
-  sendSuccess(res, serializeMarket(market, indexerStale), 200, await freshnessMeta('indexed', market.chainSyncedLedger));
+  sendSuccess(res, serializeMarket(market, indexerStale), 200, await freshnessMeta('indexed', market.chainSyncedLedger, state.indexer));
 }
 
 /**
@@ -199,10 +200,10 @@ export async function getMarketByOnChainId(req: Request, res: Response): Promise
     return;
   }
 
-  const gaps = await openGaps().catch(() => []);
-  const indexerStale = isTainted(gaps);
+  const state: IndexerState = res.locals.indexerState ?? (await readIndexerState());
+  const indexerStale = state.indexerStale;
 
-  sendSuccess(res, serializeMarket(market, indexerStale), 200, await freshnessMeta('indexed', market.chainSyncedLedger));
+  sendSuccess(res, serializeMarket(market, indexerStale), 200, await freshnessMeta('indexed', market.chainSyncedLedger, state.indexer));
 }
 
 /**

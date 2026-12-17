@@ -77,7 +77,7 @@ export interface ChainTransactionRow {
   updatedAt?: Date;
 }
 
-async function releaseBumpReservations(row: ChainTransactionRow): Promise<void> {
+export async function releaseBumpReservations(row: ChainTransactionRow): Promise<void> {
   for (const envelope of Array.isArray(row.feeBumpEnvelopes) ? row.feeBumpEnvelopes as Array<{ reservationId?: string }> : []) {
     if (envelope.reservationId) await releaseSpend(envelope.reservationId).catch((err) => logger.warn({ err, reservationId: envelope.reservationId }, 'outbox: could not release bump reservation'));
   }
@@ -249,6 +249,8 @@ export interface CompleteOutboxOptions {
   afterCommit?: () => Promise<void> | void;
   /** Custom OutboxStore (for unit tests with in-memory stores). */
   store?: OutboxStore;
+  /** 'caller': the live caller reports or rebuilds, so the kind handler is skipped. */
+  domain?: 'handler' | 'caller';
 }
 
 async function runPostCommitHooks(hooks: Array<() => Promise<void> | void>): Promise<void> {
@@ -275,6 +277,17 @@ export async function completeOutboxRow(
   const rowId = typeof rowOrId === 'string' ? rowOrId : rowOrId.id;
   const hooks: Array<() => Promise<void> | void> = [];
   if (opts.afterCommit) hooks.push(opts.afterCommit);
+
+  // Nothing to run for the domain, so one conditional update closes the row.
+  if (opts.domain === 'caller' && opts.transition) {
+    const { from = [...IN_FLIGHT], to, patch } = opts.transition;
+    const closed = await (opts.store ?? prismaOutboxStore()).transition(rowId, from, to, {
+      ...patch,
+      handledAt: new Date(),
+    });
+    if (closed) await runPostCommitHooks(hooks);
+    return closed;
+  }
 
   // In-memory OutboxStore path for unit tests that don't use Postgres.
   if (opts.store && !PRISMA_STORES.has(opts.store)) {
@@ -757,8 +770,8 @@ export async function recoverRow(
         },
       );
       if (moved) {
-        await releaseSpend(moved.id).catch((err) => logger.warn({ err, outboxId: moved.id }, 'outbox: could not release failed fee reservation'));
-        await releaseBumpReservations(row);
+        // A failed transaction was applied and charged, so it settles.
+        await settleLanded(row, landed.hash, BigInt((anyResp as any).feeCharged ?? (row.innerFee ?? '0'))).catch((err) => logger.warn({ err, outboxId: moved.id }, 'outbox: could not settle failed fee reservation'));
         stats.resolved++;
         stats.handled++;
       }

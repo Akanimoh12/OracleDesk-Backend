@@ -162,6 +162,11 @@ const outcomeTag = (o: unknown): 'Yes' | 'No' | null =>
 async function applySideEffects(event: DecodedEvent): Promise<void> {
   const p = event.params;
 
+  // Unexpected admin actions pause the agents; a failure never stops indexing.
+  await import('./admin-watch/watcher')
+    .then((m) => m.evaluateAdminEvent(event))
+    .catch((err) => logger.error({ err, eventId: event.id }, 'Indexer: admin watch failed'));
+
   // ── Pre-step: Event-driven cache invalidation (Issue #98) ──
   try {
     const { getChainCache } = await import('./chain.service');
