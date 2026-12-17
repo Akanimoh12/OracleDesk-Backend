@@ -75,7 +75,18 @@ export type AdminOp =
   | { kind: 'treasury.cancel_agent'; agent: string }
   | { kind: 'treasury.remove_agent'; agent: string }
   | { kind: 'treasury.set_creation_policy'; policy: CreationPolicyInput }
-  | { kind: 'treasury.set_drawdown_config'; config: DrawdownConfigInput };
+  | { kind: 'treasury.set_drawdown_config'; config: DrawdownConfigInput }
+  | { kind: 'treasury.set_max_mark_age'; ledgers: number }
+  | { kind: 'treasury.execute_max_mark_age' }
+  | { kind: 'treasury.cancel_max_mark_age' }
+  | { kind: 'treasury.set_yield_venue'; pool: string; maxAllocationRaw: string }
+  | { kind: 'treasury.allocate_to_yield'; amountRaw: string }
+  | { kind: 'treasury.recall_from_yield'; amountRaw: string };
+
+/** Operations that move USDC out of the treasury's idle balance and therefore need the withdraw signature floor. */
+export function requiresWithdrawSignerFloor(kind: AdminOp['kind']): boolean {
+  return kind === 'treasury.withdraw' || kind === 'treasury.allocate_to_yield';
+}
 
 export interface PreflightCheck {
   name: string;
@@ -390,6 +401,18 @@ export function humanSummary(op: AdminOp): string {
       return `Tighten CreationPolicy (${Object.entries(op.policy).map(([k, v]) => `${k}=${v}`).join(', ')}) on treasury ${CONTRACTS.treasury}`;
     case 'treasury.set_drawdown_config':
       return `Set DrawdownConfig (max_drawdown_bps=${op.config.max_drawdown_bps}, pause_duration_seconds=${op.config.pause_duration_seconds}) on treasury ${CONTRACTS.treasury}`;
+    case 'treasury.set_max_mark_age':
+      return `Propose max mark age of ${op.ledgers} ledgers on treasury ${CONTRACTS.treasury}`;
+    case 'treasury.execute_max_mark_age':
+      return `Execute pending max mark age proposal on treasury ${CONTRACTS.treasury}`;
+    case 'treasury.cancel_max_mark_age':
+      return `Cancel pending max mark age proposal on treasury ${CONTRACTS.treasury}`;
+    case 'treasury.set_yield_venue':
+      return `Set yield venue ${op.pool} with max allocation ${humanUsdc(op.maxAllocationRaw)} USDC (${op.maxAllocationRaw} base units) on treasury ${CONTRACTS.treasury}`;
+    case 'treasury.allocate_to_yield':
+      return `Allocate ${humanUsdc(op.amountRaw)} USDC (${op.amountRaw} base units) from treasury ${CONTRACTS.treasury} to the yield venue`;
+    case 'treasury.recall_from_yield':
+      return `Recall ${humanUsdc(op.amountRaw)} USDC (${op.amountRaw} base units) from the yield venue to treasury ${CONTRACTS.treasury}`;
   }
 }
 
@@ -440,6 +463,19 @@ function validateOp(op: AdminOp): void {
   if (op.kind === 'treasury.set_creation_policy' && op.policy.min_liquidity !== undefined) {
     formatUsdcSafe(op.policy.min_liquidity);
   }
+  if (op.kind === 'treasury.set_yield_venue') {
+    if (!StrKey.isValidContract(op.pool)) {
+      throw new AppError(400, 'INVALID_POOL', 'pool must be a C… contract');
+    }
+    formatUsdcSafe(op.maxAllocationRaw);
+  }
+  if (op.kind === 'treasury.allocate_to_yield' || op.kind === 'treasury.recall_from_yield') {
+    formatUsdcSafe(op.amountRaw);
+    if (BigInt(op.amountRaw) <= 0n) throw new AppError(400, 'INVALID_AMOUNT', 'amountRaw must be positive');
+  }
+  if (op.kind === 'treasury.set_max_mark_age' && (!Number.isInteger(op.ledgers) || op.ledgers < 1)) {
+    throw new AppError(400, 'INVALID_MARK_AGE', 'ledgers must be a positive integer');
+  }
 }
 
 function formatUsdcSafe(raw: string): string {
@@ -468,7 +504,8 @@ function isPermissionlessExecute(op: AdminOp): boolean {
   return (
     op.kind === 'treasury.execute_config' ||
     op.kind === 'treasury.execute_price_policy' ||
-    op.kind === 'treasury.execute_agent'
+    op.kind === 'treasury.execute_agent' ||
+    op.kind === 'treasury.execute_max_mark_age'
   );
 }
 
@@ -508,7 +545,7 @@ export async function prepareOperation(
   const threshold = permissionless ? 1 : account.thresholds.high;
   const required = permissionless
     ? 1
-    : Math.max(1, threshold, op.kind === 'treasury.withdraw' ? config.TREASURY_WITHDRAW_MIN_SIGNERS : 0);
+    : Math.max(1, threshold, requiresWithdrawSignerFloor(op.kind) ? config.TREASURY_WITHDRAW_MIN_SIGNERS : 0);
 
   let classification: ChangeClassification | undefined;
   let diff: FieldDiff[] | undefined;
@@ -670,6 +707,12 @@ const CONTRACT_METHOD_OPS = new Set<AdminOp['kind']>([
   'treasury.remove_agent',
   'treasury.set_creation_policy',
   'treasury.set_drawdown_config',
+  'treasury.set_max_mark_age',
+  'treasury.execute_max_mark_age',
+  'treasury.cancel_max_mark_age',
+  'treasury.set_yield_venue',
+  'treasury.allocate_to_yield',
+  'treasury.recall_from_yield',
 ]);
 
 async function buildUnsigned(
@@ -795,7 +838,7 @@ export function acceptSignatures(
   const required = Math.max(
     1,
     account.thresholds.high,
-    row.kind === 'treasury.withdraw' ? config.TREASURY_WITHDRAW_MIN_SIGNERS : 0,
+    requiresWithdrawSignerFloor(row.kind as AdminOp['kind']) ? config.TREASURY_WITHDRAW_MIN_SIGNERS : 0,
   );
 
   const candidates = eligibleEd25519Signers(account);

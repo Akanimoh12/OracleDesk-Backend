@@ -380,6 +380,16 @@ export function encodeProposalScArgs(method: string, params: Record<string, unkn
         xdr.ScVal.scvMap(entries.map(([k, v]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(k), val: v }))),
       ];
     }
+    case 'set_max_mark_age':
+      return [nativeToScVal(Number(params.ledgers), { type: 'u32' })];
+    case 'set_yield_venue':
+      return [
+        Address.fromString(String(params.pool)).toScVal(),
+        nativeToScVal(BigInt(String(params.maxAllocationRaw)), { type: 'i128' }),
+      ];
+    case 'allocate_to_yield':
+    case 'recall_from_yield':
+      return [nativeToScVal(BigInt(String(params.amountRaw)), { type: 'i128' })];
     default:
       return [];
   }
