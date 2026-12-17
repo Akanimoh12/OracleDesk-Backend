@@ -48,10 +48,14 @@ export function feeSpendWindows(opClass: OperationClass): FeeSpendWindow[] {
   }
 }
 
-function bounds(now: Date, windowSeconds: number): { start: Date; end: Date } {
-  const seconds = Math.floor(now.getTime() / 1000);
-  const start = Math.floor(seconds / windowSeconds) * windowSeconds * 1000;
-  return { start: new Date(start), end: new Date(start + windowSeconds * 1000) };
+/**
+ * Rolling window ending at `now`: an entry counts while it was spent after
+ * `now - windowSeconds`. `windowStart` is the entry's spend time and is never
+ * rewritten by settle/release, so adjustments stay in the window the money was
+ * committed in. `windowEnd` is when it ages out.
+ */
+function rolling(now: Date, windowSeconds: number): { since: Date; end: Date } {
+  return { since: new Date(now.getTime() - windowSeconds * 1000), end: new Date(now.getTime() + windowSeconds * 1000) };
 }
 
 function sumActive(rows: Array<{ amount: bigint; status: string }>): bigint {
@@ -73,9 +77,9 @@ export async function reserveSpend(
   const result = await withAdvisoryLockWait(`fee-spend:${opClass}`, async (tx) => {
     const client = tx as any;
     for (const window of windows) {
-      const { start, end } = bounds(now, window.windowSeconds);
+      const { since } = rolling(now, window.windowSeconds);
       const rows = await client.feeSpendEntry.findMany({
-        where: { opClass, windowSeconds: window.windowSeconds, windowStart: start, windowEnd: end, status: { in: ['RESERVED', 'SETTLED'] } },
+        where: { opClass, windowSeconds: window.windowSeconds, windowStart: { gt: since }, status: { in: ['RESERVED', 'SETTLED'] } },
         select: { amount: true, status: true, reservationId: true },
       });
       const existing = rows.find((row: any) => row.reservationId === reservationId);
@@ -84,10 +88,10 @@ export async function reserveSpend(
     }
     let entries = 0;
     for (const window of windows) {
-      const { start, end } = bounds(now, window.windowSeconds);
+      const { end } = rolling(now, window.windowSeconds);
       await client.feeSpendEntry.upsert({
         where: { reservationId_windowSeconds: { reservationId, windowSeconds: window.windowSeconds } },
-        create: { reservationId, opClass, windowSeconds: window.windowSeconds, windowStart: start, windowEnd: end, amount, status: 'RESERVED' },
+        create: { reservationId, opClass, windowSeconds: window.windowSeconds, windowStart: now, windowEnd: end, amount, status: 'RESERVED' },
         update: {},
       });
       entries++;
@@ -118,13 +122,33 @@ export async function releaseSpend(reservationId: string): Promise<void> {
 export async function spendSnapshot(opClass: OperationClass, now = new Date()): Promise<FeeSpendSnapshot[]> {
   const snapshots: FeeSpendSnapshot[] = [];
   for (const window of feeSpendWindows(opClass)) {
-    const { start, end } = bounds(now, window.windowSeconds);
+    const { since } = rolling(now, window.windowSeconds);
     const rows = await db().feeSpendEntry.findMany({
-      where: { opClass, windowSeconds: window.windowSeconds, windowStart: start, windowEnd: end, status: { in: ['RESERVED', 'SETTLED'] } },
+      where: { opClass, windowSeconds: window.windowSeconds, windowStart: { gt: since }, status: { in: ['RESERVED', 'SETTLED'] } },
       select: { amount: true, status: true },
     });
     const reserved = sumActive(rows);
-    snapshots.push({ opClass, windowSeconds: window.windowSeconds, windowStart: start, windowEnd: end, reserved, budget: window.budget, remaining: window.budget > reserved ? window.budget - reserved : 0n });
+    snapshots.push({ opClass, windowSeconds: window.windowSeconds, windowStart: since, windowEnd: now, reserved, budget: window.budget, remaining: window.budget > reserved ? window.budget - reserved : 0n });
   }
   return snapshots;
+}
+
+/**
+ * Settles a landed transaction so its entries sum to the fee actually charged:
+ * the reservation of the envelope that landed (the inner transaction, or the
+ * fee bump whose hash landed) takes `feeCharged`; every other reservation of the
+ * row is released instead of also being counted.
+ */
+export async function settleLanded(
+  row: { id: string; feeBumpEnvelopes?: unknown },
+  landedHash: string | null | undefined,
+  feeCharged: bigint,
+): Promise<void> {
+  if (!config.FEE_SPEND_ENFORCE) return;
+  const envelopes = (Array.isArray(row.feeBumpEnvelopes) ? row.feeBumpEnvelopes : []) as Array<{ hash?: string; reservationId?: string }>;
+  const landedBump = landedHash ? envelopes.find((e) => e.hash === landedHash && e.reservationId) : undefined;
+  const landedId = landedBump?.reservationId ?? row.id;
+  await settleSpend(landedId, feeCharged);
+  const others = [row.id, ...envelopes.map((e) => e.reservationId)].filter((id): id is string => Boolean(id) && id !== landedId);
+  for (const id of others) await releaseSpend(id);
 }
