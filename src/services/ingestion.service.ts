@@ -5,7 +5,7 @@ import { secret } from '../config/secrets';
 import type { AggregatedSignal, AggregatedSignals } from '../types';
 import { sanitizeSignal, sanitizeSignalText, MAX_CONTENT_CHARS, MAX_TITLE_CHARS, type SanitizedSignal } from './llm-guard.service';
 import { bulkheads } from '../lib/resilience';
-import { clockDeadline, now as clockNow, nowMs } from '../lib/clock';
+import { clockDeadline, now as clockNow } from '../lib/clock';
 import { canonicalJson, sha256Hex } from '../utils/hash.util';
 import {
   canonicalUrl,
@@ -22,6 +22,7 @@ import {
   type SourceWeightTable,
 } from './signal-normalize';
 import { getActiveWeightTable } from './source-weights.service';
+import { refreshSource } from './signal-refresh';
 import {
   assignClusters,
   getSignalStore,
@@ -400,20 +401,6 @@ export async function fetchMacroEvents(signal?: AbortSignal): Promise<SanitizedS
   return sanitizedNow(await ingestGdelt(signal));
 }
 
-/**
- * Fetches `source` unless it had a successful fetch within
- * SIGNAL_REFRESH_MINUTES. Returns whether a provider call was made.
- */
-async function ensureFresh(source: SignalSource, signal?: AbortSignal): Promise<boolean> {
-  const last = await getSignalStore().lastSuccessfulFetch(source);
-  if (last && nowMs() - last.getTime() < config.SIGNAL_REFRESH_MINUTES * 60_000) {
-    logger.debug({ source }, 'Signal source fresh — reading from the store');
-    return false;
-  }
-  await FETCHERS[source](signal);
-  return true;
-}
-
 // ─── Aggregator ───────────────────────────────────────────────────────────────
 
 /** Signals older than this (by lastSeenAt) are not offered to the agents. */
@@ -468,7 +455,7 @@ export function representatives(rows: SignalRow[], now: Date, table?: SourceWeig
  * mid-cycle only affects the next aggregation.
  */
 export async function aggregateSignals(signal?: AbortSignal): Promise<AggregatedSignals> {
-  const refreshed = await Promise.allSettled((Object.keys(FETCHERS) as SignalSource[]).map((s) => ensureFresh(s, signal)));
+  const refreshed = await Promise.allSettled((Object.keys(FETCHERS) as SignalSource[]).map((s) => refreshSource(s, () => FETCHERS[s](), { signal })));
   for (const r of refreshed) {
     if (r.status === 'rejected') {
       if (signal?.aborted) throw signal.reason;

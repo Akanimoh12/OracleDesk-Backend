@@ -76,6 +76,32 @@ export interface PurgeResult {
   signals: number;
 }
 
+/** What the refresh logic needs to know about a source's recent fetches (#470). */
+export interface FetchHistory {
+  lastOkAt: Date | null;
+  lastAttemptAt: Date | null;
+  /** Failed fetches since the last `ok`; `skipped_no_key` and aborted attempts are ignored. */
+  consecutiveFailures: number;
+}
+
+/** `rows` must be newest first. */
+export function buildFetchHistory(rows: Array<{ status: string; startedAt: Date; error: string | null }>): FetchHistory {
+  let lastOkAt: Date | null = null;
+  let lastAttemptAt: Date | null = null;
+  let consecutiveFailures = 0;
+  let counting = true;
+  for (const r of rows) {
+    if (r.status === 'skipped_no_key' || r.error === 'aborted') continue;
+    lastAttemptAt ??= r.startedAt;
+    if (r.status === 'ok') {
+      lastOkAt = r.startedAt;
+      break;
+    }
+    if (counting) consecutiveFailures++;
+  }
+  return { lastOkAt, lastAttemptAt, consecutiveFailures };
+}
+
 export interface SignalStore {
   upsert(rows: NormalizedSignal[], now: Date): Promise<UpsertResult[]>;
   /** Near-dup candidates published since `since` in these categories (null = uncategorised). */
@@ -84,6 +110,8 @@ export interface SignalStore {
   setClusters(assignments: Array<{ id: string; clusterId: string }>): Promise<void>;
   recordFetch(f: FetchRecord): Promise<void>;
   lastSuccessfulFetch(source: string): Promise<Date | null>;
+  /** Recent fetch outcomes for refresh decisions and backoff (#470). */
+  fetchHistory(source: string): Promise<FetchHistory>;
   /** Signals last seen at or after `since`. */
   recent(since: Date): Promise<SignalRow[]>;
   purge(opts: PurgeOptions): Promise<PurgeResult>;
@@ -189,6 +217,16 @@ export const prismaSignalStore: SignalStore = {
     return row?.startedAt ?? null;
   },
 
+  async fetchHistory(source) {
+    const rows = await prisma.signalFetch.findMany({
+      where: { source, status: { not: 'skipped_no_key' } },
+      orderBy: { startedAt: 'desc' },
+      take: 10,
+      select: { status: true, startedAt: true, error: true },
+    });
+    return buildFetchHistory(rows);
+  },
+
   async recent(since) {
     const rows = await prisma.signal.findMany({
       where: { lastSeenAt: { gte: since } },
@@ -286,6 +324,13 @@ export class MemorySignalStore implements SignalStore {
   async lastSuccessfulFetch(source: string): Promise<Date | null> {
     const ok = this.fetches.filter((f) => f.source === source && f.status === 'ok');
     return ok.length === 0 ? null : new Date(Math.max(...ok.map((f) => f.startedAt.getTime())));
+  }
+
+  async fetchHistory(source: string): Promise<FetchHistory> {
+    const rows = this.fetches
+      .filter((f) => f.source === source)
+      .sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime());
+    return buildFetchHistory(rows);
   }
 
   async recent(since: Date): Promise<SignalRow[]> {
