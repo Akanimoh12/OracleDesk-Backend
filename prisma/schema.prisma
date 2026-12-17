@@ -1092,7 +1092,7 @@ model AdminOperation {
   signedXdr       String?
   signatures      Json     @default("[]")
   weightCollected Int      @default(0)
-  /// PREPARED | PARTIALLY_SIGNED | READY | SUBMITTED | SUCCESS | FAILED | EXPIRED | CANCELLED
+  /// PREPARED | PARTIALLY_SIGNED | READY | SUBMITTING | SUBMITTED | SUCCESS | FAILED | EXPIRED | CANCELLING | CANCELLED
   status          String
   resultXdr       String?
   ledger          Int?

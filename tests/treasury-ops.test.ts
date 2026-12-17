@@ -46,6 +46,7 @@ async function stubPrisma(row: any = null) {
   (prisma.adminOperation.findUnique as any) = async () => row;
   (prisma.adminOperation.create as any) = async ({ data }: any) => ({ id: 'op-1', ...data });
   (prisma.adminOperation.update as any) = async ({ data }: any) => ({ id: 'op-1', ...data });
+  (prisma.adminOperation.updateMany as any) = async () => ({ count: 1 });
   (prisma.agentLog.create as any) = async ({ data }: any) => ({ id: 'log-1', ...data });
   return prisma;
 }
@@ -158,4 +159,19 @@ test('submit records SUCCESS with ledger and audits the change (#156)', async ()
   assert.equal(result.status, 'SUCCESS');
   assert.equal(result.ledger, 123);
   assert.equal((prisma.agentLog.create as any).mock?.calls?.length ?? 1, 1);
+});
+
+test('cancelling a signed operation marks it CANCELLING and hides the envelope (#484)', async () => {
+  const { cancelOperation } = await import('../src/services/treasury-ops.service');
+  const row = { id: 'op-6', status: 'READY', signedXdr: 'AAAA', signatures: [], expiresAt: new Date('2027-01-01T00:00:00.000Z') };
+  const prisma = await stubPrisma(row);
+  (prisma.adminOperation.updateMany as any) = async ({ where, data }: any) => {
+    const allowed = where.status.in ?? [where.status];
+    if (!allowed.includes(row.status)) return { count: 0 };
+    Object.assign(row, data);
+    return { count: 1 };
+  };
+  const result = await cancelOperation('op-6', 'GADMIN');
+  assert.equal(result.status, 'CANCELLING');
+  assert.equal(result.signedXdr, null);
 });
