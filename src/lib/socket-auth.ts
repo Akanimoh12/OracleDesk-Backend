@@ -40,11 +40,25 @@ export function isPrivateEvent(event: string): event is PrivateEvent {
   return (PRIVATE_EVENTS as readonly string[]).includes(event);
 }
 
-/** Guards every global (public) emit: private events must never go through it. */
+/** Events for the `admins` room only. */
+export const OPERATOR_EVENTS = ['AGENT_CONTROL_CHANGED', 'MARKET_DRIFT', 'OPS_INCIDENT'] as const;
+
+/** Guards every global (public) emit: private and operator events must never go through it. */
 export function assertPublic(event: string): void {
   if (isPrivateEvent(event)) {
     throw new Error(`${event} is a private event and cannot be broadcast; use emitToUser`);
   }
+  if ((OPERATOR_EVENTS as readonly string[]).includes(event)) {
+    throw new Error(`${event} is an operator event and cannot be broadcast; emit it to the admins room`);
+  }
+}
+
+/** Full payload to admins; everyone else gets the status without the reason. */
+export function emitAgentControl(io: Server, payload: Record<string, unknown>): void {
+  io.to('admins').emit('AGENT_CONTROL_CHANGED', payload);
+  // Built field by field so nothing new in the payload leaks by default.
+  const { scope, paused, until } = payload;
+  io.emit('AGENT_STATUS', { scope, paused, until });
 }
 
 // ─── Registry ────────────────────────────────────────────────────────────
