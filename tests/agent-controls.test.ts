@@ -20,6 +20,8 @@ type Row = {
 };
 
 /** In-memory agent_controls / agent_control_events; transactions are serialised by a mutex, which models FOR UPDATE / FOR SHARE ordering. */
+import { fakeHoldDelegate } from './helpers/fake-holds';
+
 async function installStore() {
   const { prisma } = await import('../src/lib/prisma');
   const rows = new Map<string, Row>(
@@ -29,7 +31,10 @@ async function installStore() {
   const last = () => events[events.length - 1];
   const state = { failReads: false, beforeShareRead: null as null | (() => Promise<void>) };
   let tail: Promise<unknown> = Promise.resolve();
+  const holds = fakeHoldDelegate();
+  (prisma as any).agentControlHold = holds;
   const tx = {
+    agentControlHold: holds,
     $queryRawUnsafe: async (sql: string, scope: string) => {
       if (sql.includes('FOR SHARE')) {
         await state.beforeShareRead?.();
@@ -346,4 +351,12 @@ test('POST /markets/generate answers 423 AGENT_PAUSED and starts no job when the
     (e: any) => e.code === 'AGENT_PAUSED' && e.statusCode === 423,
   );
   assert.equal(cycles, 0);
+});
+
+test('an unreadable holds table fails closed (#485)', async () => {
+  await installStore();
+  const { prisma } = await import('../src/lib/prisma');
+  (prisma as any).agentControlHold = { findMany: async () => { throw new Error('db down'); } };
+  const c = await freshControls();
+  await assert.rejects(c.assertAgentActive('TRADER'), (e: any) => e.code === 'AGENT_CONTROL_UNAVAILABLE');
 });
