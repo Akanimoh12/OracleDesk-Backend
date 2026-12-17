@@ -907,6 +907,69 @@ async function revokeOpenSep7Requests(operationId: string): Promise<void> {
     .catch(() => {});
 }
 
+type IncomingTx = { hash(): Buffer; signatures?: Array<{ hint(): Buffer; signature(): Buffer }> };
+
+/**
+ * Serialises signature merges per operation (#465). The row is locked with
+ * SELECT ... FOR UPDATE, the merge is recomputed from the locked row, and the
+ * SEP-7 token claim commits in the same transaction. A merge that adds no new
+ * signature returns the current state without rewriting the row or consuming
+ * the token.
+ */
+async function mergeSignaturesLocked(input: {
+  operationId: string;
+  incomingTx: IncomingTx;
+  admin: AccountState;
+  addedBy: string;
+  channel: 'paste' | 'sep7';
+  now: number;
+  sep7RequestId?: string;
+}): Promise<{ accepted: ReturnType<typeof acceptSignatures>; changed: boolean }> {
+  return prisma.$transaction(async (tx: any) => {
+    await tx.$queryRaw`SELECT "id" FROM "admin_operations" WHERE "id" = ${input.operationId} FOR UPDATE`;
+    const row = await tx.adminOperation.findUnique({ where: { id: input.operationId } });
+    if (!row) throw new AppError(404, 'ADMIN_OP_NOT_FOUND', 'Admin operation not found');
+    if (row.expiresAt.getTime() <= input.now) {
+      throw new AppError(410, 'ADMIN_OP_EXPIRED', 'This operation has expired; prepare a new one');
+    }
+    if (!['PREPARED', 'PARTIALLY_SIGNED'].includes(row.status)) {
+      throw new AppError(409, 'ADMIN_OP_NOT_SIGNABLE', `Operation is ${row.status}`);
+    }
+    if (input.incomingTx.hash().toString('hex') !== row.txHash) {
+      throw new AppError(409, 'ADMIN_OP_HASH_MISMATCH', 'Signed transaction body does not match the prepared operation');
+    }
+
+    const accepted = acceptSignatures(row, input.incomingTx, input.admin, input.now, input.addedBy, input.channel);
+    if (accepted.newlyAccepted.length === 0) return { accepted, changed: false };
+
+    if (input.sep7RequestId) {
+      const claimed = await tx.sep7Request.updateMany({
+        where: { id: input.sep7RequestId, status: 'ISSUED' },
+        data: { status: 'USED', usedAt: new Date(input.now) },
+      });
+      if (claimed.count !== 1) {
+        throw new AppError(410, 'SEP7_TOKEN_INVALID', 'Signing request is no longer valid');
+      }
+    }
+    await tx.adminOperation.update({
+      where: { id: row.id },
+      data: {
+        signedXdr: accepted.signedXdr,
+        signatures: accepted.signatures as unknown as object,
+        weightCollected: accepted.weightCollected,
+        status: accepted.status,
+      },
+    });
+    if (accepted.status === 'READY') {
+      await tx.sep7Request.updateMany({
+        where: { operationId: row.id, status: 'ISSUED' },
+        data: { status: 'REVOKED' },
+      });
+    }
+    return { accepted, changed: true };
+  });
+}
+
 /** Merges a signed XDR into the prepared operation after hash/signature checks. */
 export async function addSignature(
   operationId: string,
@@ -943,29 +1006,15 @@ export async function addSignature(
   const admin = (row.sourceAccount && (deps.account ? await deps.account(row.sourceAccount) : await readAccount(row.sourceAccount))) || null;
   if (!admin) throw new AppError(503, 'ADMIN_STATE_UNAVAILABLE', 'Could not read the admin account state');
 
-  const accepted = acceptSignatures(row, incomingTx, admin, now, addedBy, channel);
-
-  // Compare-and-set: a cancel that landed meanwhile must not be overwritten.
-  const saved = await prisma.adminOperation.updateMany({
-    where: { id: row.id, status: { in: ['PREPARED', 'PARTIALLY_SIGNED'] } },
-    data: {
-      signedXdr: accepted.signedXdr,
-      signatures: accepted.signatures as unknown as object,
+  // The merge is recomputed from the locked row, so concurrent signers all land (#465).
+  const { accepted, changed } = await mergeSignaturesLocked({ operationId: row.id, incomingTx, admin, addedBy, channel, now });
+  if (changed) {
+    await audit(row.id, accepted.status, addedBy, {
       weightCollected: accepted.weightCollected,
-      status: accepted.status,
-    },
-  });
-  if (saved.count !== 1) {
-    throw new AppError(409, 'ADMIN_OP_NOT_SIGNABLE', 'Operation changed while signing');
+      required: accepted.requiredSigners,
+      channel,
+    });
   }
-  if (accepted.status === 'READY') {
-    await revokeOpenSep7Requests(row.id);
-  }
-  await audit(row.id, accepted.status, addedBy, {
-    weightCollected: accepted.weightCollected,
-    required: accepted.requiredSigners,
-    channel,
-  });
 
   return {
     status: accepted.status,
@@ -1176,42 +1225,25 @@ export async function handleSep7Callback(
     throw new AppError(403, 'NOT_A_SIGNER', 'Signer is no longer authorized on the source account');
   }
 
-  // Compare-and-set single-use transition inside a transaction so concurrent
-  // callbacks with the same token result in exactly one winner.
-  const accepted = acceptSignatures(row, incomingTx, admin, now, `sep7:${reqRow.signer}`, 'sep7');
-  await prisma.$transaction(async (tx: any) => {
-    const claimed = await tx.sep7Request.updateMany({
-      where: { id: reqRow.id, status: 'ISSUED' },
-      data: { status: 'USED', usedAt: new Date(now) },
-    });
-    if (claimed.count !== 1) {
-      throw new AppError(410, 'SEP7_TOKEN_INVALID', 'Signing request is no longer valid');
-    }
-    const saved = await tx.adminOperation.updateMany({
-      where: { id: row.id, status: { in: ['PREPARED', 'PARTIALLY_SIGNED'] } },
-      data: {
-        signedXdr: accepted.signedXdr,
-        signatures: accepted.signatures as unknown as object,
-        weightCollected: accepted.weightCollected,
-        status: accepted.status,
-      },
-    });
-    if (saved.count !== 1) {
-      throw new AppError(409, 'ADMIN_OP_NOT_SIGNABLE', 'Operation changed while signing');
-    }
-    if (accepted.status === 'READY') {
-      await tx.sep7Request.updateMany({
-        where: { operationId: row.id, status: 'ISSUED' },
-        data: { status: 'REVOKED' },
-      });
-    }
+  // The token claim and the signature merge commit together under the
+  // operation's row lock, so concurrent callbacks cannot lose each other (#465).
+  const { accepted, changed } = await mergeSignaturesLocked({
+    operationId: row.id,
+    incomingTx,
+    admin,
+    addedBy: `sep7:${reqRow.signer}`,
+    channel: 'sep7',
+    now,
+    sep7RequestId: reqRow.id,
   });
 
-  await audit(row.id, accepted.status, `sep7:${reqRow.signer}`, {
-    weightCollected: accepted.weightCollected,
-    required: accepted.requiredSigners,
-    channel: 'sep7',
-  });
+  if (changed) {
+    await audit(row.id, accepted.status, `sep7:${reqRow.signer}`, {
+      weightCollected: accepted.weightCollected,
+      required: accepted.requiredSigners,
+      channel: 'sep7',
+    });
+  }
 
   io?.to('admins').emit('ADMIN_OP_SIGNATURE_ADDED', {
     operationId: row.id,
