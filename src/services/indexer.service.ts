@@ -233,6 +233,16 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
     logger.warn({ err, eventId: event.id }, 'Indexer: chain cache invalidation failed');
   }
 
+  if (event.contractName === 'marketCore' && (event.eventName === 'LpFeesClaimed' || event.eventName === 'FeesSweptTo')) {
+    try {
+      const fees = await import('./market-fees.service');
+      if (event.eventName === 'LpFeesClaimed') await fees.applyLpFeesClaimed(event);
+      else await fees.recordFeeSweep(event);
+    } catch (err) {
+      logger.error({ err, eventId: event.id }, 'Indexer: fee projection failed');
+    }
+  }
+
   if (event.contractName === 'marketCore') {
     if (['MarketCreated', 'Trade', 'Redeemed', 'MarketResolved'].includes(event.eventName)) {
       try {

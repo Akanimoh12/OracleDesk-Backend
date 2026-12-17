@@ -302,6 +302,27 @@ model LpPosition {
   @@map("lp_positions")
 }
 
+/// One row per market-core `FeesSweptTo` event (#450). `recipientMatches` is false
+/// when protocol fees went somewhere other than the treasury we expect.
+model MarketFeeSweep {
+  id               String   @id @default(uuid())
+  /// chain_events id of the FeesSweptTo event; makes the projection idempotent.
+  eventId          String   @unique
+  onChainMarketId  BigInt
+  marketId         String?
+  recipient        String
+  expectedRecipient String
+  recipientMatches Boolean
+  amountRaw        Decimal  @db.Decimal(39, 0)
+  ledger           Int
+  txHash           String?
+  createdAt        DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([onChainMarketId])
+  @@index([recipientMatches])
+  @@map("market_fee_sweeps")
+}
+
 // Background job for market generation process, tracking status and errors
 model MarketGenerationJob {
   id          String              @id @default(cuid())
