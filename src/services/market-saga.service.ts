@@ -7,7 +7,7 @@
 // call, a market insert or a chain submission that already succeeded.
 //
 //   STARTED          gateCycle('MARKET_MAKER')                       → GATED
-//   GATED            aggregateSignals() (count + aggregatedAt only)  → SIGNALS_READY
+//   GATED            aggregateSignals() once → signal snapshot (#468) → SIGNALS_READY
 //   SIGNALS_READY    generateMarketQuestion (LLM, once)              → PROPOSED
 //   PROPOSED         prepareResolvableProposal, planPriceMarket,
 //                    reserveProposal (atomic dedup, #283)            → VALIDATED
@@ -31,6 +31,7 @@ import { logger } from '../lib/logger';
 import { config } from '../config';
 import { AppError } from '../middlewares/error.middleware';
 import { aggregateSignals } from './ingestion.service';
+import { hashSignals, loadSignalSnapshot, takeSignalSnapshot } from './signal-snapshot.service';
 import {
   generateMarketQuestion,
   createMarketFromProposal,
@@ -146,13 +147,19 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
     }
   },
 
-  GATED: async () => {
-    // Only the count and timestamp are stored; raw payloads stay in the
-    // signal store and are re-read (no LLM cost) by the next step.
+  GATED: async (ctx) => {
+    // One snapshot per run (#468): later steps and replays read it back and
+    // never call aggregateSignals() again.
     const signals = await aggregateSignals();
     if (signals.signalCount === 0) return skip('NO_SIGNALS');
+    const snap = await takeSignalSnapshot(ctx.run.id, signals);
     return {
-      outputs: { signalCount: signals.signalCount, aggregatedAt: signals.aggregatedAt },
+      outputs: {
+        signalSnapshotId: snap.id,
+        signalSnapshotHash: snap.hash,
+        signalCount: snap.signalCount,
+        aggregatedAt: snap.aggregatedAt,
+      },
       next: 'SIGNALS_READY',
     };
   },
@@ -161,7 +168,14 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
     // Idempotency: never pay for a second proposal.
     if (ctx.outputs.proposal) return { next: 'PROPOSED' };
 
-    const signals = await aggregateSignals();
+    // Legacy runs that reached this step without a snapshot take one now.
+    let snapshotId = ctx.outputs.signalSnapshotId as string | undefined;
+    let late = false;
+    if (!snapshotId) {
+      snapshotId = (await takeSignalSnapshot(ctx.run.id, await aggregateSignals())).id;
+      late = true;
+    }
+    const signals = await loadSignalSnapshot(snapshotId);
     let generated;
     try {
       generated = await generateMarketQuestion(signals, genContext(ctx.priority));
@@ -186,8 +200,11 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
     return {
       outputs: {
         proposal,
-        proposalProvenance: provenance,
-        groundingSignalIds: groundingSignals.map((s: any) => s.id ?? null),
+        proposalProvenance: { ...provenance, signalSnapshotHash: hashSignals(signals) },
+        signalSnapshotId: snapshotId,
+        snapshotTakenLate: late || undefined,
+        // signals.id values, not the prompt-local labels (n1, f1…).
+        groundingSignalIds: groundingSignals.map((s: any) => s.signalId),
         evidence,
         // #223: the weight set that scored `evidence`, recorded in the trace.
         sourceWeightSet: signals.weightSet ?? null,
@@ -475,6 +492,8 @@ function isPermanent(err: any, attempts: number): boolean {
   return (
     attempts >= config.SAGA_MAX_ATTEMPTS ||
     err?.code === 'IPFS_NOT_CONFIGURED' ||
+    err?.code === 'SIGNAL_SNAPSHOT_MISSING' ||
+    err?.code === 'SIGNAL_SNAPSHOT_CORRUPT' ||
     String(err?.message ?? '').includes('TradeCapExceeded') ||
     String(err?.message ?? '').includes('DailyCapExceeded')
   );
