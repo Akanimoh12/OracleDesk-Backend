@@ -452,6 +452,8 @@ export const envObjectSchema = z
     // #245: seconds after the decision ledger's close time that an agent trade
     // may still execute (the on-chain deadline for the v2 entrypoints).
     TRADE_DECISION_TTL_SECONDS: z.string().default('60').transform(Number).pipe(z.number().int().min(1).max(300)),
+    // Shared-cache lifetime of anonymous trace-detail responses (#467); non-VALID verdicts are never shared-cached.
+    TRACE_DETAIL_SHARED_MAX_AGE: z.string().default('30').transform(Number).pipe(z.number().int().min(0).max(300)),
     TIMEOUT_TRACE_PUBLISH_SECONDS: z.string().default('45').transform(Number).pipe(z.number().int().min(10).max(180)),
     TIMEOUT_MAINTENANCE_SECONDS: z.string().default('30').transform(Number).pipe(z.number().int().min(10).max(120)),
     AUTH_EXPIRY_MARGIN_LEDGERS: z.string().default('12').transform(Number).pipe(z.number().int().min(2).max(100)),

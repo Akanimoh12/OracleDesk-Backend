@@ -36,6 +36,8 @@ export interface BulkheadStats {
   queued: number;
   rejected: number;
   shed: number;
+  /** Calls that timed out but whose promise is still pending (#462). */
+  orphaned: number;
   byClass: Record<CallerClass, ClassBulkheadStats>;
 }
 
@@ -331,6 +333,7 @@ const CRITICAL_WAIT_WARN_INTERVAL_MS = 60_000;
 
 export class Bulkhead {
   private activeCount = 0;
+  private orphanCount = 0;
   private readonly policies: Record<CallerClass, ClassPolicy>;
   private readonly activeByClass: Record<CallerClass, number>;
   private readonly queues: Record<CallerClass, QueueEntry[]>;
@@ -408,8 +411,30 @@ export class Bulkhead {
       queued: totalQueued,
       rejected: totalRejected,
       shed: totalShed,
+      orphaned: this.orphanCount,
       byClass,
     };
+  }
+
+  /**
+   * Tracks a call that timed out while its promise is still pending. The slot is
+   * already released; the late result or rejection is discarded, never applied.
+   */
+  trackOrphan(work: Promise<unknown>): void {
+    this.orphanCount++;
+    const done = () => {
+      this.orphanCount--;
+    };
+    work.then(
+      () => {
+        logger.debug({ dep: this.name }, 'late result discarded after timeout');
+        done();
+      },
+      (err) => {
+        logger.debug({ dep: this.name, err }, 'late rejection discarded after timeout');
+        done();
+      },
+    );
   }
 
   private canAdmit(cls: CallerClass): boolean {
@@ -727,6 +752,31 @@ export function getBulkheadStats(): Record<Dependency, BulkheadStats> {
   return out;
 }
 
+/**
+ * Rejects as soon as `handle.signal` aborts, even when `work` ignores the signal
+ * (#462). The slot is then freed by the caller while `work` is tracked as an orphan.
+ */
+export async function raceDeadline<T>(dep: Dependency, handle: DeadlineHandle, work: Promise<T>): Promise<T> {
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(handle.signal.reason ?? new TimeoutError(dep, handle.ms));
+    if (handle.signal.aborted) onAbort();
+    else handle.signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } finally {
+    handle.signal.removeEventListener('abort', onAbort);
+  }
+}
+
+/** Call before a side effect placed after an `await` inside a withTimeout callback. */
+export function throwIfTimedOut(signal: AbortSignal): void {
+  if (signal.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new TimeoutError('rpc-read', 0);
+  }
+}
+
 export async function withTimeout<T>(
   dep: Dependency,
   fn: (signal: AbortSignal) => Promise<T>,
@@ -736,9 +786,20 @@ export async function withTimeout<T>(
 
   return bulkhead.run(async () => {
     const handle = deadline(dep, opts?.signal, opts?.ms);
+    const work = (async () => fn(handle.signal))(); // sync throws become rejections
+    let settled = false;
+    work.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
     try {
-      return await fn(handle.signal);
+      return await raceDeadline(dep, handle, work);
     } catch (err: any) {
+      if (handle.signal.aborted && !settled) bulkhead.trackOrphan(work);
       if (opts?.signal?.aborted) {
         if (err instanceof ClientAbortedError) throw err;
         throw new ClientAbortedError(err?.message ?? 'Client aborted request');

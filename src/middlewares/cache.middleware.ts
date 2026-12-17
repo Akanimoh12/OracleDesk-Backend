@@ -1,3 +1,4 @@
+import { named } from '../utils/named.util';
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { sha256Hex, canonicalJson } from '../utils/hash.util';
 import { checkAccess } from '../services/subscription.service';
@@ -36,6 +37,13 @@ export async function authClass(req: Request): Promise<string> {
 }
 
 export function cachePolicy(
+  policyInput: CachePolicy | ((req: Request, res: Response) => CachePolicy | Promise<CachePolicy>),
+): RequestHandler {
+  const label = typeof policyInput === 'function' ? 'dynamic' : policyInput.kind;
+  return named(`cachePolicy(${label})`, cachePolicyImpl(policyInput));
+}
+
+function cachePolicyImpl(
   policyInput: CachePolicy | ((req: Request, res: Response) => CachePolicy | Promise<CachePolicy>),
 ): RequestHandler {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {

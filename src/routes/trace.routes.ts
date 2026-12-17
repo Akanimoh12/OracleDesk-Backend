@@ -17,6 +17,8 @@ import { optionalAuth, requireAuth } from '../middlewares/auth.middleware';
 import { idempotent } from '../middlewares/idempotency.middleware';
 import { cachePolicy, validator, noStore } from '../middlewares/cache.middleware';
 import { prisma } from '../lib/prisma';
+import { config } from '../config';
+import { TraceVerdictKind, traceDetailVersion } from '../services/trace-audit.service';
 
 const router = Router();
 
@@ -35,17 +37,19 @@ router.get(
       ...(typeof marketId === 'string' && marketId ? { marketId } : {}),
     };
     const [agg, count] = await Promise.all([
-      (prisma.reasoningTrace.aggregate as any)({
+      prisma.reasoningTrace.aggregate({
         where,
-        _max: { updatedAt: true, verdictCheckedAt: true },
+        _max: { updatedAt: true },
+        // Changes only when some verdict really changes (unlike max(verdictCheckedAt)).
+        _sum: { verdictVersion: true },
       }),
       prisma.reasoningTrace.count({ where }),
     ]);
     const maxUpdated = agg._max.updatedAt?.toISOString() ?? '0';
-    const maxVerdictChecked = agg._max.verdictCheckedAt?.toISOString() ?? '0';
+    const verdictSum = agg._sum.verdictVersion ?? 0;
     const page = req.query.page ?? '1';
     const limit = req.query.limit ?? '20';
-    return `traces:${maxUpdated}:${maxVerdictChecked}:${count}:${page}:${limit}`;
+    return `traces:${maxUpdated}:${verdictSum}:${count}:${page}:${limit}`;
   }),
   listTraces,
 );
@@ -65,10 +69,13 @@ router.get(
     if (!req.headers.authorization) {
       const trace = await prisma.reasoningTrace.findUnique({
         where: { id: String(req.params.id) },
-        select: { onChainTraceId: true },
+        select: { onChainTraceId: true, verdict: true },
       });
-      if (trace && trace.onChainTraceId !== null) {
-        return { kind: 'shared', maxAge: 300, swr: 0 };
+      // Flagged / revoked / mismatched traces may change again: never shared-cached.
+      const nonValid = trace?.verdict && trace.verdict !== TraceVerdictKind.VALID;
+      if (trace && trace.onChainTraceId !== null && !nonValid) {
+        const maxAge = config.TRACE_DETAIL_SHARED_MAX_AGE;
+        return { kind: 'shared', maxAge, swr: maxAge };
       }
     }
     return { kind: 'personalised', maxAge: 0 };
@@ -76,10 +83,10 @@ router.get(
   validator(async (req) => {
     const trace = await prisma.reasoningTrace.findUnique({
       where: { id: String(req.params.id) },
-      select: { id: true, updatedAt: true, verified: true, onChainTraceId: true },
+      select: { id: true, updatedAt: true, verified: true, onChainTraceId: true, verdict: true, verdictVersion: true },
     });
     if (!trace) return null;
-    return `trace:${trace.id}:${trace.updatedAt.toISOString()}:${trace.verified}:${trace.onChainTraceId ?? ''}:${trace.verdict ?? 'UNKNOWN'}:${trace.verdictVersion ?? 0}`;
+    return traceDetailVersion(trace);
   }),
   getTrace,
 );

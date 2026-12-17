@@ -98,29 +98,6 @@ router.get('/chain/spec-compat', requirePermission('admin.read'), getSpecCompat)
 router.get('/chain/signing-keys', requirePermission('chain.signing_keys'), requireStepUp, getChainSigningKeys);
 router.post('/chain/signing-keys/register', requirePermission('chain.signing_keys'), requireStepUp, registerChainSigningKey);
 router.post('/chain/signing-keys/:publicKey/retire', requirePermission('chain.signing_keys'), requireStepUp, retireChainSigningKey);
-router.get('/treasury', getTreasury);
-router.get('/treasury/operations', listTreasuryOperations);
-router.post('/treasury/operations', createOperation);
-router.get('/treasury/operations/:id', getTreasuryOperation);
-router.post('/treasury/operations/:id/signatures', addOperationSignature);
-router.post('/treasury/operations/:id/submit', submitTreasuryOperation);
-router.post('/treasury/operations/:id/record', recordTreasuryOperation);
-router.post('/treasury/operations/:id/cancel', cancelTreasuryOperation);
-router.get('/agents/controls', getAgentControls);
-router.post('/agents/:agent/pause', pauseAgentControl);
-router.post('/agents/:agent/resume', resumeAgentControl);
-router.get('/status', getSystemStatus);
-router.get('/fees', getChainFeesReport);
-router.get('/execution-quality', getExecutionQuality);
-router.get('/disputes', getDisputes);
-router.post('/disputes/:id/ack', ackDispute);
-router.post('/disputes/:id/cancel-tx', cancelDisputeTx);
-router.post('/disputes/:id/void-tx', voidDisputeTx);
-router.get('/trace-audit', getTraceAuditSummary);
-router.post('/trace-audit/run', triggerTraceAuditRun);
-router.get('/reconciliation/runs', listReconciliationRuns);
-router.get('/reconciliation/runs/:id', getReconciliationRun);
-router.post('/reconciliation/run', triggerReconciliationRun);
 
 // Portfolio risk snapshots (#280)
 import { getRiskPortfolio, getRiskPortfolioHistory, runRiskPortfolio } from '../controllers/risk.controller';

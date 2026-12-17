@@ -35,6 +35,18 @@ export const TraceVerdictKind = {
 
 export type TraceVerdictKind = (typeof TraceVerdictKind)[keyof typeof TraceVerdictKind];
 
+/** ETag source for GET /traces/:id (#467): includes the verdict so a revocation changes it. */
+export function traceDetailVersion(t: {
+  id: string;
+  updatedAt: Date;
+  verified: boolean;
+  onChainTraceId: bigint | null;
+  verdict: string | null;
+  verdictVersion: number;
+}): string {
+  return `trace:${t.id}:${t.updatedAt.toISOString()}:${t.verified}:${t.onChainTraceId ?? ''}:${t.verdict ?? 'UNKNOWN'}:${t.verdictVersion}`;
+}
+
 export interface ParsedTraceVerdict {
   kind: TraceVerdictKind;
   reason?: string | null;

@@ -260,3 +260,7 @@ article body.
 - Responses plausible: the scenario's assertions should follow from the
   recording, not from luck.
 - The diff touches only the cassettes of the scenarios you re-recorded.
+
+## Route surface
+
+`src/lib/route-surface.ts` lists every Express route with its middleware chain (`instrumentMounts()` before importing the app, then `collectRouteSurface(app)`). Admin mutations must carry `requirePermission(...)` and x402 allowance routes `requireServiceAuth`; reviewers should check new routes in any surface diff.

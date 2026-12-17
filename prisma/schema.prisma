@@ -579,6 +579,12 @@ model ReasoningTrace {
   previewSources      Json?             // First 2 sources (free preview)
   lastAuditStatus     TraceAuditStatus?
   lastAuditedAt       DateTime?
+  /// Registry verdict (#467). verdictVersion only increments on a real change.
+  verdict              String?
+  verdictReason        String?
+  verdictEffectiveFrom BigInt?
+  verdictCheckedAt     DateTime?
+  verdictVersion       Int               @default(0)
   createdAt           DateTime          @default(now())
   updatedAt           DateTime          @updatedAt
 
@@ -1772,4 +1778,22 @@ model LlmModelDemotion {
 
   @@index([task, active, expiresAt])
   @@map("llm_model_demotions")
+}
+
+/// One immutable signal snapshot per market generation run (#468).
+model GenerationSignalSnapshot {
+  id               String   @id @default(uuid())
+  runId            String   @unique
+  aggregatedAt     DateTime @db.Timestamptz(3)
+  weightSetId      String?
+  weightSetVersion Int
+  signalIds        String[]
+  /// AggregatedSignals with sanitized fields only; Dates as ISO strings.
+  payload          Json
+  /// sha256 of the canonical JSON of payload.
+  contentHash      String
+  createdAt        DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([createdAt])
+  @@map("generation_signal_snapshots")
 }
