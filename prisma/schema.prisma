@@ -598,6 +598,9 @@ model ReasoningTrace {
   verdictEffectiveFrom BigInt?
   verdictCheckedAt     DateTime?
   verdictVersion       Int               @default(0)
+  executionState      TraceExecutionState @default(NOT_APPLICABLE)
+  retractedAt         DateTime?         @db.Timestamptz(3)
+  retractionReason    String?
   createdAt           DateTime          @default(now())
   updatedAt           DateTime          @updatedAt
 
@@ -1209,6 +1212,14 @@ model ConstraintQuarantine {
 }
 
 /// Lifecycle of a reasoning trace's on-chain publication (#131).
+/// Whether the decision a trader trace describes was actually executed (#448).
+enum TraceExecutionState {
+  NOT_APPLICABLE
+  AWAITING_EXECUTION
+  EXECUTED
+  RETRACTED
+}
+
 enum TracePublicationStatus {
   AWAITING_PIN
   AWAITING_MARKET

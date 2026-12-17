@@ -1490,3 +1490,7 @@ transaction-level events are never treated as contract events. When both meta an
 field are present they must match exactly; disagreement fails closed with
 `CHAIN_READ_INCONSISTENT`, while an unknown future meta arm fails with
 `CHAIN_META_UNSUPPORTED`.
+
+### Trader trace execution state (#448)
+
+`reasoning_traces.executionState` is `NOT_APPLICABLE` (market-maker traces), `AWAITING_EXECUTION` (a trader trace written before its order), `EXECUTED` or `RETRACTED`. `markTraceExecuted` and `retractTrace` in `trace-execution.service.ts` are compare-and-set on `AWAITING_EXECUTION`, so repeats are no-ops. Retract only on a definitive non-execution (rejected, cancelled, dry-run, permanent failure); a pending chain submission must leave the trace awaiting. `RETRACTED` traces are excluded from `GET /traces`, calibration and source-weight fitting. Rolling back: the columns are additive; drop the three filters to restore the old behaviour.
