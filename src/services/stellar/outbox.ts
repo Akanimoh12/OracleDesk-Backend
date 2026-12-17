@@ -104,6 +104,8 @@ export interface OutboxStore {
   findUnhandled(): Promise<ChainTransactionRow[]>;
   findByAnyHash(hashes: string[]): Promise<ChainTransactionRow | null>;
   findById(id: string): Promise<ChainTransactionRow | null>;
+  /** Rows written for one domain record, newest first. */
+  findByRef(kind: string, refId: string): Promise<ChainTransactionRow[]>;
   markHandled(id: string): Promise<void>;
   /** Fee-bump bookkeeping (#38): CAS on bumpAttempts. */
   recordBump(row: ChainTransactionRow, outerHash: string, envelope: unknown): Promise<boolean>;
@@ -167,6 +169,9 @@ export function prismaOutboxStore(): OutboxStore {
     },
     async findById(id) {
       return outbox().findUnique({ where: { id } });
+    },
+    async findByRef(kind, refId) {
+      return outbox().findMany({ where: { kind, refId }, orderBy: { createdAt: 'desc' }, take: 5 });
     },
     async markHandled(id) {
       await outbox().updateMany({ where: { id, handledAt: null }, data: { handledAt: new Date() } });

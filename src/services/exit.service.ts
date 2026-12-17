@@ -14,6 +14,7 @@
  * unknown stays SUBMITTED and blocks new exits for that position until the
  * next call reconciles it against the on-chain balance, so it never sells twice.
  */
+import type { PositionExit } from '@prisma/client';
 import { nowMs } from '../lib/clock';
 import { config } from '../config';
 import { prisma } from '../lib/prisma';
@@ -48,7 +49,7 @@ import {
   quoteSell,
 } from './chain.service';
 import { ChainError, ChainPendingError } from './stellar/errors';
-import { registerHandler, type ChainTransactionRow, type CompletionContext, type CompletionOutcome } from './stellar/outbox';
+import { prismaOutboxStore, registerHandler, type ChainTransactionRow, type CompletionContext, type CompletionOutcome } from './stellar/outbox';
 import { AgentPausedError } from './agent-controls.service';
 import crypto from 'node:crypto';
 import { ExitTraceDocV1 } from '../schemas/trace';
@@ -443,12 +444,51 @@ async function backfillShares(position: LoadedPosition, held: bigint): Promise<L
   return { ...position, sharesRaw: shares.toString(), costBasisRaw: costBasisRaw.toString() };
 }
 
+async function reconcileFromOutbox(
+  position: LoadedPosition,
+  stuck: PositionExit,
+  row: ChainTransactionRow,
+): Promise<boolean> {
+  // Still in flight, or its completion handler has yet to run.
+  if (!row.handledAt || !['SUCCESS', 'FAILED', 'EXPIRED'].includes(row.status)) return false;
+  if (row.status !== 'SUCCESS') {
+    await prisma.positionExit.updateMany({
+      where: { id: stuck.id, status: 'SUBMITTED' },
+      data: { status: 'FAILED', error: `EXIT_TX_${row.status}: ${row.error ?? ''}` },
+    });
+    return true;
+  }
+  const fill = await resolveAgentTradeFill({
+    txHashes: [row.landedHash, row.hash, ...(row.feeBumpHashes ?? [])],
+    onChainMarketId: position.market.onChainMarketId!,
+    isBuy: false,
+    outcome: position.direction === 'YES' ? 'Yes' : 'No',
+  });
+  if (!fill) {
+    logger.warn({ exitId: stuck.id }, 'Exit landed but its Trade event is not available yet');
+    return false;
+  }
+  await applyConfirmedExit(position, stuck.id, {
+    sold: fill.shares,
+    collateralOut: fill.collateral,
+    txHash: row.landedHash ?? row.hash,
+    reason: stuck.reason,
+    note: 'Reconciled from the Trade event',
+  });
+  return true;
+}
+
 /**
- * Resolves an exit stuck in SUBMITTED by comparing the on-chain balance with
- * the position's recorded shares. Returns false if it can't be decided yet.
+ * Resolves an exit stuck in SUBMITTED by its own transaction, or by
+ * the on-chain balance when it has none. Returns false if it can't be decided yet.
  */
-async function reconcileStuckExit(position: LoadedPosition, stuck: any): Promise<boolean> {
+async function reconcileStuckExit(position: LoadedPosition, stuck: PositionExit): Promise<boolean> {
   try {
+    // The exit's own transaction decides. The pooled balance is only read when there is none.
+    const rows = await prismaOutboxStore().findByRef('trade.sell', stuck.id);
+    const row = rows.find((r) => r.status === 'SUCCESS') ?? rows[0];
+    if (row) return await reconcileFromOutbox(position, stuck, row);
+
     const held = await chainHeld(position.market.onChainMarketId!, position.direction);
     const others = (await prisma.position.findMany({
       where: { marketId: position.marketId, direction: position.direction, status: 'OPEN', id: { not: position.id } },

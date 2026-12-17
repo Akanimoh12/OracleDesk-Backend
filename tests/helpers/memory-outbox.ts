@@ -70,6 +70,9 @@ export function memoryStore(): MemoryStore {
       const row = rows.get(id);
       return row ? { ...row } : null;
     },
+    async findByRef(kind, refId) {
+      return [...rows.values()].filter((r) => r.kind === kind && r.refId === refId).reverse().map((r) => ({ ...r }));
+    },
     async markHandled(id) {
       const row = rows.get(id);
       if (row && !row.handledAt) row.handledAt = new Date();
