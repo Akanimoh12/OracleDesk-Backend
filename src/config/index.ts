@@ -362,6 +362,8 @@ export const envObjectSchema = z
     // dry-run: every write is built and simulated, never signed or sent.
     // live: writes are signed with AGENT_SECRET_KEY and submitted (testnet only).
     CHAIN_EXECUTION_MODE: z.enum(['dry-run', 'live']).default('dry-run'),
+    // Max distance of a price-market threshold from Reflector spot, in bps of spot (#449).
+    PRICE_THRESHOLD_BAND_BPS: z.coerce.number().int().min(100).max(100_000).default(5000),
     AGENT_SECRET_KEY: optionalString,
     // Optional per-scope identities. When unset, the shared agent remains the
     // safe backwards-compatible fallback.

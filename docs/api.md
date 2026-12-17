@@ -1815,6 +1815,10 @@ Body: `{ "operation": { ... }, "force"?: boolean }`, where `operation` is one of
 - `{ "kind": "treasury.deposit", "from": "G…", "amountRaw": "100000000" }`
 - `{ "kind": "treasury.collect_market_fees", "onChainMarketId": "7" }`
 - `{ "kind": "market_core.set_paused", "paused": false }`
+- `{ "kind": "treasury.set_max_mark_age", "ledgers": 120 }`, then `treasury.execute_max_mark_age` (permissionless after the delay) or `treasury.cancel_max_mark_age`
+- `{ "kind": "treasury.set_yield_venue", "pool": "C…", "maxAllocationRaw": "500000000000" }`
+- `{ "kind": "treasury.allocate_to_yield", "amountRaw": "100000000" }` (needs at least `TREASURY_WITHDRAW_MIN_SIGNERS` signatures, like `treasury.withdraw`)
+- `{ "kind": "treasury.recall_from_yield", "amountRaw": "100000000" }`
 
 Returns `{ id, xdr, networkPassphrase, hash, expiresAt, requiredSigners,
 thresholds, checks, humanSummary, status }`. Pre-flight failures return

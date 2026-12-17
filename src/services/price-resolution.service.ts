@@ -316,6 +316,33 @@ export async function checkFeed(
   return { ok: true };
 }
 
+// ─── Threshold sanity (#449) ─────────────────────────────────────────────────
+
+export type ThresholdRejection = 'THRESHOLD_ALREADY_CROSSED' | 'THRESHOLD_OUT_OF_BAND' | null;
+
+/**
+ * Rejects a price threshold that is already true at proposal time or farther
+ * from spot than `bandBps` of spot. All values are fixed-point integers in the
+ * same decimals, compared as bigint (never floats).
+ */
+export function checkThresholdAgainstSpot(
+  thresholdRaw: bigint,
+  spotRaw: bigint,
+  direction: 'Above' | 'AtOrAbove' | 'Below' | 'AtOrBelow',
+  bandBps: number,
+): ThresholdRejection {
+  if (spotRaw <= 0n) return null; // no usable spot: leave it to the feed checks
+  const crossed =
+    direction === 'Above' ? spotRaw > thresholdRaw
+    : direction === 'AtOrAbove' ? spotRaw >= thresholdRaw
+    : direction === 'Below' ? spotRaw < thresholdRaw
+    : spotRaw <= thresholdRaw;
+  if (crossed) return 'THRESHOLD_ALREADY_CROSSED';
+  const distance = thresholdRaw > spotRaw ? thresholdRaw - spotRaw : spotRaw - thresholdRaw;
+  if (distance * 10_000n > spotRaw * BigInt(bandBps)) return 'THRESHOLD_OUT_OF_BAND';
+  return null;
+}
+
 // ─── Structured proposal planning ────────────────────────────────────────────
 
 export interface PriceResolutionBlock {
@@ -397,6 +424,12 @@ export async function planPriceMarket(
     spec = buildPriceSpec(proposal, feed, decimals);
   } catch {
     return fallback('THRESHOLD_PRECISION');
+  }
+
+  const spot = await reader.lastPrice(feed.reflector, feed.asset);
+  if (spot) {
+    const rejection = checkThresholdAgainstSpot(BigInt(spec.threshold), spot.price, proposal.direction, config.PRICE_THRESHOLD_BAND_BPS);
+    if (rejection) return fallback(rejection);
   }
 
   let resolutionAtCreation: number | null = null;

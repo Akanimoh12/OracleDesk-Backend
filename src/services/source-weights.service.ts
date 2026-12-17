@@ -713,6 +713,7 @@ export async function loadWeightSamples(db: Db, since: Date | null): Promise<{ s
       AND m."resolvedOutcome" IS NOT NULL
       AND m."onChainMarketId" IS NOT NULL
       AND t."createdAt" < m."resolvedAt"
+      AND t."executionState" <> 'RETRACTED'
       AND (${sinceIso}::text IS NULL OR m."resolvedAt" >= ${sinceIso}::timestamp)
     ORDER BY t."marketId", t."createdAt", t.id
   `);

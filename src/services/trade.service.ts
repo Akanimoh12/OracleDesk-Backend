@@ -14,6 +14,7 @@ import { isPermanentFailure } from './stellar/failures';
 import { registerHandler, type ChainTransactionRow, type CompletionContext, type CompletionOutcome } from './stellar/outbox';
 import { Prisma } from '@prisma/client';
 import { enqueueTracePublication } from './trace-publish.service';
+import { markTraceExecuted, retractTrace } from './trace-execution.service';
 import { attachTracePredicatesToPosition } from './hedge-predicate.service';
 import {
   classifyLiquidityBucket,
@@ -70,8 +71,10 @@ export async function applyBuySuccess(
   tradeId: string,
   fill: { sharesOut: bigint; collateralIn: bigint; feeRaw: bigint; txHash: string | null; innerTxHash: string | null; traceId?: string | null },
 ): Promise<void> {
-  const trade = await db.trade.findUnique({ where: { id: tradeId }, select: { id: true, marketId: true, direction: true, amount: true } });
+  const trade = await db.trade.findUnique({ where: { id: tradeId }, select: { id: true, marketId: true, direction: true, amount: true, traceId: true } });
   if (!trade) return;
+  // The buy applied, so the trace now describes a real position (#448).
+  if (trade.traceId) await markTraceExecuted(db, trade.traceId);
 
   const fillPriceBps = priceBpsFromRaw(fill.collateralIn, fill.sharesOut);
   const effectivePrice = fillPriceBps === null ? 0 : fillPriceBps / 10_000;
@@ -149,6 +152,9 @@ export async function handleTradeBuyOutcome(
         errorMessage: errText,
       },
     });
+    // Definitive non-execution: the trace describes an order that never happened (#448).
+    const failed = await ctx.tx.trade.findUnique({ where: { id: tradeId }, select: { status: true, traceId: true } });
+    if (failed?.traceId && failed.status === 'FAILED') await retractTrace(ctx.tx, failed.traceId, `trade ${outcome.status}`);
     const isSlippage = /SlippageExceeded/i.test(errText);
     await markExecutionReportOutcome({
       tradeId,

@@ -101,6 +101,8 @@ export async function generateReasoningTrace(
       previewSources:      previewSources as any,
       verified:            false,
       isPublic:            false,
+      // A trader opening a position is only real once the buy applies (#448).
+      executionState:      input.agentType === 'TRADER' && input.decisionType === 'OPEN_POSITION' ? 'AWAITING_EXECUTION' : 'NOT_APPLICABLE',
     },
     update: {},
   });

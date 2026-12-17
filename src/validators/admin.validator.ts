@@ -53,6 +53,13 @@ export const adminOpSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('treasury.remove_agent'), agent: address }),
   z.object({ kind: z.literal('treasury.set_creation_policy'), policy: creationPolicySchema }),
   z.object({ kind: z.literal('treasury.set_drawdown_config'), config: drawdownConfigSchema }),
+  // Mark age and Blend yield operations (#447)
+  z.object({ kind: z.literal('treasury.set_max_mark_age'), ledgers: z.number().int().min(1).max(4_294_967_295) }),
+  z.object({ kind: z.literal('treasury.execute_max_mark_age') }),
+  z.object({ kind: z.literal('treasury.cancel_max_mark_age') }),
+  z.object({ kind: z.literal('treasury.set_yield_venue'), pool: address, maxAllocationRaw: rawAmount }),
+  z.object({ kind: z.literal('treasury.allocate_to_yield'), amountRaw: rawAmount }),
+  z.object({ kind: z.literal('treasury.recall_from_yield'), amountRaw: rawAmount }),
 ]);
 
 export const createOperationSchema = z.object({

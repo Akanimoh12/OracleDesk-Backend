@@ -61,6 +61,8 @@ export async function listTraces(req: Request, res: Response): Promise<void> {
   }
 
   const where = {
+    // Traces of orders that never executed are not part of the public feed (#448).
+    executionState: { not: 'RETRACTED' as const },
     ...(agentType ? { agentType: agentType as 'MARKET_MAKER' | 'TRADER' } : {}),
     ...(typeof marketId === 'string' && marketId ? { marketId } : {}),
   };
