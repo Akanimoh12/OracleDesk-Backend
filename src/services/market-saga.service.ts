@@ -195,7 +195,7 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
       return skip('GENERATION_FAILED', { error: err instanceof Error ? err.message : String(err) });
     }
 
-    const { proposal, provenance, groundingSignals } = generated;
+    const { proposal, provenance, groundingSignals, grounding } = generated;
     const evidence = evidenceFromSignals(groundingSignals.length > 0 ? groundingSignals : signals.news.slice(0, 3));
     return {
       outputs: {
@@ -203,8 +203,9 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
         proposalProvenance: { ...provenance, signalSnapshotHash: hashSignals(signals) },
         signalSnapshotId: snapshotId,
         snapshotTakenLate: late || undefined,
-        // signals.id values, not the prompt-local labels (n1, f1…).
-        groundingSignalIds: groundingSignals.map((s: any) => s.signalId),
+        // signals.id values next to their prompt-local labels (n1, f1…) (#463).
+        grounding,
+        groundingSignalIds: grounding.map((g) => g.signalId),
         evidence,
         // #223: the weight set that scored `evidence`, recorded in the trace.
         sourceWeightSet: signals.weightSet ?? null,
@@ -311,7 +312,7 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
     });
     const existingMarketId = ctx.run.marketId ?? linkedRun?.marketId;
     if (existingMarketId) return { outputs: { marketId: existingMarketId }, next: 'MARKET_PERSISTED' };
-    const { proposal, seedDecision, seedPolicy, proposalProvenance, resolutionDetails, reservationId } = ctx.outputs;
+    const { proposal, seedDecision, seedPolicy, proposalProvenance, resolutionDetails, reservationId, groundingSignalIds } = ctx.outputs;
     await extendLease(reservationId).catch(() => {});
 
     // The market row, the reservation commit and run.marketId share one
@@ -326,6 +327,8 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
         proposalProvenance,
         resolutionDetails,
         tx,
+        undefined,
+        groundingSignalIds,
       );
       await tx.market.update({ where: { id: created.id }, data: { seedPolicy: seedPolicy as object } });
       await commitReservation(reservationId, created.id, tx);

@@ -148,12 +148,26 @@ export function buildMarketPrompts(
   return { system, user, sent, quarantined, sources };
 }
 
+/** A resolved proposal citation: the stable signals.id next to its prompt-local label (#463). */
+export interface GroundingRef {
+  promptId: string;
+  signalId: string;
+  source: string;
+  publisher: string | null;
+  publishedAt: string | null;
+  url: string | null;
+}
+
 export interface GeneratedProposal {
   proposal: MarketProposal;
   /** Who produced the proposal (#66); stored in Market.generationProvenance. */
   provenance: LlmProvenance;
   /** The signals the proposal cites in grounding_signal_ids, as aggregated (#73). */
   groundingSignals: AggregatedSignal[];
+  /** One entry per distinct resolved citation, with the stable signal id (#463). */
+  grounding: GroundingRef[];
+  /** Cited prompt ids that match no signal the model was shown (unknown or quarantined). */
+  unresolvedGroundingIds: string[];
 }
 
 /**
@@ -244,7 +258,28 @@ export async function generateMarketQuestion(
   const groundingSignals = proposal.grounding_signal_ids
     .map((id) => sources[id])
     .filter((s): s is AggregatedSignal => Boolean(s));
-  return { proposal, provenance, groundingSignals };
+
+  const grounding: GroundingRef[] = [];
+  const unresolvedGroundingIds: string[] = [];
+  for (const promptId of new Set(proposal.grounding_signal_ids)) {
+    const s = sources[promptId];
+    if (!s || !s.signalId) {
+      unresolvedGroundingIds.push(promptId);
+      continue;
+    }
+    grounding.push({
+      promptId,
+      signalId: s.signalId,
+      source: s.source,
+      publisher: s.publisher ?? null,
+      publishedAt: s.publishedAt ?? null,
+      url: s.url ?? null,
+    });
+  }
+  if (unresolvedGroundingIds.length > 0) {
+    await logAgentAction('MARKET_MAKER', 'WARN', 'PROPOSAL_UNRESOLVED_GROUNDING', null, { unresolvedGroundingIds });
+  }
+  return { proposal, provenance, groundingSignals, grounding, unresolvedGroundingIds };
 }
 
 /**
@@ -361,6 +396,8 @@ export async function createMarketFromProposal(
   tx?: Prisma.TransactionClient,
   /** Corroboration verdict (#228); stored as Market.corroboration. */
   corroboration?: Record<string, unknown> | null,
+  /** signals.id values that grounded the proposal (#463); stored as Market.groundingSignalIds. */
+  groundingSignalIds?: string[],
 ): Promise<Market> {
   const finalCategory = normalizeCategory(proposal.category);
   // Callers that persist the market together with other rows (the saga run,
@@ -382,6 +419,7 @@ export async function createMarketFromProposal(
       ...(resolutionDetails ? { resolutionDetails: resolutionDetails as unknown as Prisma.InputJsonValue } : {}),
       ...(provenance ? { generationProvenance: provenance as unknown as Prisma.InputJsonValue } : {}),
       ...(corroboration ? { corroboration: corroboration as Prisma.InputJsonValue } : {}),
+      ...(groundingSignalIds && groundingSignalIds.length > 0 ? { groundingSignalIds } : {}),
     },
   });
 

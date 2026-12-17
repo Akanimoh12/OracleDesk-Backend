@@ -253,6 +253,8 @@ model Market {
   resolutionDetails  Json?
   /// LlmProvenance of the call that proposed this market (#66). Null for older rows.
   generationProvenance Json?
+  /// signals.id values that grounded the proposal (#463)
+  groundingSignalIds   String[] @default([])
   /// Embedding of the normalised question (#69), vector(768). Read and written with raw SQL only.
   questionEmbedding  Unsupported("vector(768)")?
   /// Model that produced questionEmbedding; vectors are compared only within one model.
