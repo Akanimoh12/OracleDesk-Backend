@@ -1073,6 +1073,13 @@ the snapshot. The trader's reasoning traces carry the same
 
 #### `GET /portfolio/positions`
 
+**Public view is delayed (#457).** Only positions whose opening trade is older than
+`PUBLIC_PORTFOLIO_DELAY_SECONDS` (default 3600) are listed, and `edgeDetected`, `edgeBps`,
+`kellyFraction` and `lastExit` are omitted. `meta.delaySeconds` and `meta.asOf` describe the
+delay; reconcile against the daily transparency report. Live detail, with those fields, is
+`GET /admin/portfolio/positions` (and `GET /admin/portfolio`), which need `admin.read` and are
+`no-store`.
+
 Query `status`, `page`, `limit`. Response: `Position[]` with
 `market { question, category, settlementCurrency, expiryTimestamp, onChainMarketId }`,
 `trade { direction, amount, amountRaw, collateralRaw, sharesRaw, feeRaw, price,

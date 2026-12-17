@@ -1,7 +1,8 @@
 import { Router } from 'express';
-import { getPlatformStats, getPortfolio, getPositions } from '../controllers/portfolio.controller';
+import { getPlatformStats, getPortfolio, getPublicPositions } from '../controllers/portfolio.controller';
 import { cachePolicy, validator } from '../middlewares/cache.middleware';
 import { prisma } from '../lib/prisma';
+import { publicPositionsWhere } from '../services/public-portfolio.service';
 
 const router = Router();
 
@@ -17,7 +18,8 @@ router.get(
   cachePolicy({ kind: 'shared', maxAge: 15, swr: 60 }),
   validator(async (req) => {
     const status = req.query.status as any;
-    const where = { ...(status ? { status } : {}) };
+    // The ETag covers only the delayed view, so it changes only when that view does.
+    const where = publicPositionsWhere(status);
     const [agg, count] = await Promise.all([
       prisma.position.aggregate({ where, _max: { updatedAt: true } }),
       prisma.position.count({ where }),
@@ -27,7 +29,7 @@ router.get(
     const limit = req.query.limit ?? '20';
     return `positions:${maxUpdated}:${count}:${page}:${limit}`;
   }),
-  getPositions,
+  getPublicPositions,
 );
 
 router.get(
