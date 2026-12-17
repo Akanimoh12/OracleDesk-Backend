@@ -21,7 +21,7 @@ import { ChainError } from './stellar/errors';
 import { getOnChainMarketWithLedger } from './chain.service';
 import { rpcServer } from './stellar/clients';
 import { CURSOR_ID } from './indexer.service';
-import { applyMarketFinality } from './market-finality';
+import { applyMarketFinality, isFinalityWrite } from './market-finality';
 
 export const RECONCILE_LOCK = 'market-reconciler';
 /** close_time is ledger time; allow this much slack between ledger and observation. */
@@ -364,7 +364,7 @@ async function applyRepairs(
   if (finality) {
     const outcome = finality.driftClass === 'MISSED_VOID' ? null : (market.status.tag === 'Resolved' ? market.status.values[0].tag : null);
     // The exact resolution time is unknown; the observation time stands in for it.
-    return applyMarketFinality(row.id, outcome, ledgerTime, ledger);
+    return isFinalityWrite(await applyMarketFinality(row.id, outcome, ledgerTime, ledger, 'RECONCILER'));
   }
   const data: Record<string, unknown> = { chainSyncedLedger: ledger };
   for (const f of repairs) {

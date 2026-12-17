@@ -195,6 +195,11 @@ model User {
   @@map("users")
 }
 
+enum FinalitySource {
+  EVENT
+  RECONCILER
+}
+
 /// AI-generated prediction markets, created on Stellar through the treasury contract
 model Market {
   id                 String             @id @default(uuid())
@@ -240,6 +245,9 @@ model Market {
   seedPolicy         Json?
   /// Highest ledger whose chain state this row reflects; guards writes from the indexer and the reconciler (#83).
   chainSyncedLedger  Int?
+  /// Who made the market final: the indexed MarketResolved event, or a reconciler repair with an approximate resolvedAt (#469).
+  finalitySource     FinalitySource?
+  finalityLedger     Int?
   lastReconciledAt   DateTime?          @db.Timestamptz(3)
   /// Resolvability block pinned in question document v2 (source id, URL, measurable, comparator, threshold, deadline, instructions). Null for markets created before #74.
   resolutionDetails  Json?
