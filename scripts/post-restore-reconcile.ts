@@ -49,6 +49,10 @@ async function main(): Promise<void> {
     if (report.specs.missing.length || report.specs.hashMismatch.length) {
       process.exitCode = 1;
     }
+    // 2: the money evidence is bad or incomplete.
+    if (report.payments.failed.length || (report.scan.requested && !report.scan.complete)) {
+      process.exitCode = 2;
+    }
   } finally {
     await prisma.$disconnect();
   }
