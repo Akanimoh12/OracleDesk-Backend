@@ -8,28 +8,11 @@ import {
 } from '../services/auth.service';
 import { createContractChallenge, verifyContractChallenge } from '../services/sep45.service';
 import { signToken } from '../middlewares/auth.middleware';
-
-const challengeSchema = z.object({
-  address: z.string().min(1),
-  memo: z.union([z.string(), z.number()]).optional(),
-  pow: z
-    .object({ nonce: z.string().min(1), salt: z.string().min(1) })
-    .optional(),
-});
-
-const verifySchema = z.object({
-  address: z.string().min(1),
-  signed: z.string().min(1),
-  memo: z.union([z.string(), z.number()]).optional(),
-});
+import { challengeSchema, contractVerifySchema, verifySchema } from '../validators/auth.validator';
 
 const contractChallengeSchema = z.object({
   account: z.string().min(1),
   home_domain: z.string().min(1).optional(),
-});
-
-const contractVerifySchema = z.object({
-  authorization_entries: z.string().min(1).max(16 * 1024),
 });
 
 function invalid(res: Response, error: z.ZodError): void {
@@ -38,14 +21,11 @@ function invalid(res: Response, error: z.ZodError): void {
 
 /** POST /auth/challenge — { address, memo?, pow? } → challenge transaction */
 export async function postChallenge(req: Request, res: Response): Promise<void> {
-  const parsed = challengeSchema.safeParse(req.body);
-  if (!parsed.success) {
-    invalid(res, parsed.error);
-    return;
-  }
-  const result = await createChallenge(parsed.data.address, parsed.data.memo, {
+  // Already validated by validate({ body: challengeSchema }) on the route (#464).
+  const body = req.body as z.infer<typeof challengeSchema>;
+  const result = await createChallenge(body.address, body.memo, {
     ip: req.ip,
-    pow: parsed.data.pow ?? null,
+    pow: body.pow ?? null,
   });
   if (result.pow) res.setHeader('X-Auth-PoW', `bits=${result.pow.bits}; salt=${result.pow.salt}`);
   sendSuccess(res, result);
@@ -53,15 +33,8 @@ export async function postChallenge(req: Request, res: Response): Promise<void> 
 
 /** POST /auth/verify — { address, signed, memo? } → { token, userId, walletAddress } */
 export async function postVerify(req: Request, res: Response): Promise<void> {
-  const parsed = verifySchema.safeParse(req.body);
-  if (!parsed.success) {
-    invalid(res, parsed.error);
-    return;
-  }
-  sendSuccess(
-    res,
-    await verifyChallenge(parsed.data.address, parsed.data.signed, parsed.data.memo),
-  );
+  const body = req.body as z.infer<typeof verifySchema>;
+  sendSuccess(res, await verifyChallenge(body.address, body.signed, body.memo));
 }
 
 /**
@@ -105,10 +78,6 @@ export async function getContractChallenge(req: Request, res: Response): Promise
 
 /** POST /auth/contract/verify — signed SEP-45 entries → a JWT (#47). */
 export async function postContractVerify(req: Request, res: Response): Promise<void> {
-  const parsed = contractVerifySchema.safeParse(req.body);
-  if (!parsed.success) {
-    invalid(res, parsed.error);
-    return;
-  }
-  sendSuccess(res, await verifyContractChallenge(parsed.data.authorization_entries));
+  const body = req.body as z.infer<typeof contractVerifySchema>;
+  sendSuccess(res, await verifyContractChallenge(body.authorization_entries));
 }

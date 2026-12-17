@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "build:test": "tsc -p tsconfig.test.json",
+    "gen:openapi": "tsx scripts/gen-openapi.ts",
     "test": "npm run build:test && node --test --test-concurrency=1 dist-tests/tests/*.test.js",
     "test:integration": "npm run build:test && node --test --test-concurrency=4 --test-global-setup=dist-tests/tests/integration/global-setup.js dist-tests/tests/integration/*.int.test.js",
     "test:x402:prepare": "npm ci --prefix contracts/oracledesk-stellar/x402 --omit=optional --no-audit --no-fund",
