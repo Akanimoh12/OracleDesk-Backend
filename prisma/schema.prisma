@@ -867,6 +867,10 @@ model Signal {
   clusterId          String?
   /// FRED observation value.
   numericValue       Float?
+  /// Exact fixed-point value in feed units (decimal string), with its decimals and the RPC ledger (#449).
+  numericRaw         String?
+  numericDecimals    Int?
+  ledger             Int?
   /// 64-bit SimHash of title + summary prefix, signed.
   simhash            BigInt?
 
