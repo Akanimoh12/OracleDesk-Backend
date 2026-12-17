@@ -214,13 +214,14 @@ export async function runTraderPolicy(
   // Circuit breaker: abort the scan if too many consecutive stale-price markets (#266).
   let consecutiveStale = 0;
   const scheduled = await runMarketAnalyses(
-    activeMarkets.map((market) => ({ marketId: market.id, deadlineAt: Date.now() + config.TRADER_MARKET_DEADLINE_MS })),
+    activeMarkets.map((market) => ({ marketId: market.id, deadlineAt: env.clock.now().getTime() + config.TRADER_MARKET_DEADLINE_MS })),
     async (task, marketSignal) => {
       const market = activeMarkets.find((candidate) => candidate.id === task.marketId);
       if (!market) throw new Error(`market ${task.marketId} disappeared from candidate set`);
       return analyzeAndTradeMarket(env, params, cycle, market, signals, recordDecision, marketSignal);
     },
-    { concurrency: config.TRADER_MARKET_CONCURRENCY, signal },
+    // All time comes from the env clock so a replay's deadlines do not depend on wall-clock speed (#466).
+    { concurrency: config.TRADER_MARKET_CONCURRENCY, signal, now: () => env.clock.now().getTime() },
   );
   for (const result of scheduled) {
     signal?.throwIfAborted();

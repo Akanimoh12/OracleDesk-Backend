@@ -285,7 +285,7 @@ function utcMidnight(d: Date): Date {
  * The policy's window onto the replay. Every read is built from state the
  * replay has applied up to the simulated clock; nothing consults the
  * database or the wall clock. The clock is explicitly UTC (production's
- * drawdown check uses local midnight).
+ * drawdown check also uses UTC midnight, via utcStartOfDay).
  */
 class BacktestEnv implements TraderEnv {
   readonly clock: Clock;
@@ -330,16 +330,6 @@ class BacktestEnv implements TraderEnv {
       totalLiquidity: this.liquidity(m), expiryTimestamp: new Date(m.closeTime * 1000),
       // The replay's market ids are the on-chain ids.
       onChainMarketId: BigInt(m.id),
-    };
-  }
-
-  /** The simulated pool, as production's decision price and sizing reads see the chain (#266, #225). */
-  async price(m: MarketView): Promise<DecisionPrice> {
-    this.seen('price');
-    const pool = this.r.markets.get(m.id)!.pool;
-    return {
-      yesBps: BigInt(pool.priceYesBps()), reserveYes: pool.reserveYes, reserveNo: pool.reserveNo, feeBps: pool.feeBps,
-      asOfLedger: this.r.latestLedger, source: 'indexed', lagLedgers: 0,
     };
   }
 
@@ -407,20 +397,6 @@ class BacktestEnv implements TraderEnv {
     const fed = (latest.get('FRED') ?? []) as AggregatedSignals['fed'];
     const macro = (latest.get('GDELT') ?? []) as AggregatedSignals['macro'];
     return { news, fed, macro, aggregatedAt: now, signalCount: news.length + fed.length + macro.length };
-  }
-
-  async price(market: MarketView): Promise<DecisionPrice> {
-    const sim = this.r.markets.get(market.id);
-    if (!sim) throw new Error(`Unknown backtest market ${market.id}`);
-    return {
-      yesBps: BigInt(sim.pool.priceYesBps()),
-      reserveYes: sim.pool.reserveYes,
-      reserveNo: sim.pool.reserveNo,
-      feeBps: sim.pool.feeBps,
-      asOfLedger: 0,
-      source: 'indexed',
-      lagLedgers: 0,
-    };
   }
 
   async closedPnlSince(t: Date) {
@@ -501,7 +477,12 @@ class BacktestEnv implements TraderEnv {
     if (d.kind === 'DRAWDOWN_PAUSE') this.r.drawdownPauses++;
   }
 
-  /** The replayed pool is the indexed state as of the newest applied event: never stale (#266). */
+  /**
+   * The only `price()` for the replay (#466). The replayed pool is the indexed
+   * state as of the newest applied event: never stale (#266), tagged with the
+   * replay ledger, and an unknown market throws `StalePriceError` as production
+   * does for a market it cannot price.
+   */
   async price(m: MarketView): Promise<DecisionPrice> {
     this.seen('price');
     const market = this.r.markets.get(m.id);
