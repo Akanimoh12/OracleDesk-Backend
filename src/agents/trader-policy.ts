@@ -87,6 +87,8 @@ export interface Explainer { step(step: ExplainStep): void }
 /** Budget state shared by the orders of one cycle. */
 interface CycleBudget {
   current: TreasuryBudget;
+  /** Markets with an unresolved buy in flight (#455). */
+  inflightMarkets: Set<string>;
 }
 
 export async function runTraderPolicy(
@@ -114,7 +116,20 @@ export async function runTraderPolicy(
     });
     return;
   }
-  const cycle: CycleBudget = { current: budget };
+  // Unresolved buys are invisible to the position checks, so read them once per cycle (#455).
+  let inflightMarkets = new Set<string>();
+  try {
+    const inflight = await env.inflight?.();
+    if (inflight) {
+      inflightMarkets = new Set(inflight.byMarket.keys());
+      if (inflight.orphanTradeIds.length > 0) {
+        logger.warn({ tradeIds: inflight.orphanTradeIds }, 'INFLIGHT_ORPHAN_TRADE');
+      }
+    }
+  } catch (err) {
+    logger.warn({ err: (err as Error)?.message }, 'Trader Agent: in-flight exposure read failed');
+  }
+  const cycle: CycleBudget = { current: budget, inflightMarkets };
   const bankroll = toDisplayUsdc(budget.availableRaw);
 
   // Step 1: Check daily drawdown limit against the live bankroll
@@ -258,6 +273,17 @@ export async function analyzeMarket(
         data: { reason: 'POSITION_ALREADY_OPEN' },
       });
       return finish('POSITION_ALREADY_OPEN');
+    }
+
+    // Skip if a buy on this market was submitted but is not confirmed yet (#455).
+    if (cycle.inflightMarkets.has(market.id)) {
+      await recordDecision({
+        kind: 'SKIP',
+        reasonCode: 'TRADE_IN_FLIGHT',
+        marketId: market.id,
+        data: { reason: 'TRADE_IN_FLIGHT' },
+      });
+      return finish('TRADE_IN_FLIGHT');
     }
 
     // Guard: skip markets without an on-chain id — price() cannot serve them (#266).
