@@ -244,15 +244,7 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
       return skip('DUPLICATE', { dedup: { reason: reservation.reason, match: reservation.match ?? null } });
     }
 
-    const market = await prisma.$transaction(async (tx) => {
-      const created = await createMarketFromProposal(proposal, undefined, undefined, tx);
-      await tx.marketGenerationRun.update({
-        where: { id: ctx.run.id },
-        data: { marketId: created.id },
-      });
-      return created;
-    });
-
+    // The market is created exactly once, in SEED_PLANNED; PROPOSED only reserves.
     return {
       outputs: {
         proposal,
@@ -294,7 +286,14 @@ const STEPS: Partial<Record<GenerationRunState, StepFn>> = {
   },
 
   SEED_PLANNED: async (ctx) => {
-    if (ctx.run.marketId) return { outputs: { marketId: ctx.run.marketId }, next: 'MARKET_PERSISTED' };
+    // Read the database, not only the in-memory run, so a market already linked
+    // to this run is never created a second time.
+    const linkedRun = await prisma.marketGenerationRun.findUnique({
+      where: { id: ctx.run.id },
+      select: { marketId: true },
+    });
+    const existingMarketId = ctx.run.marketId ?? linkedRun?.marketId;
+    if (existingMarketId) return { outputs: { marketId: existingMarketId }, next: 'MARKET_PERSISTED' };
     const { proposal, seedDecision, seedPolicy, proposalProvenance, resolutionDetails, reservationId } = ctx.outputs;
     await extendLease(reservationId).catch(() => {});
 
@@ -523,7 +522,8 @@ export async function advance(
         if (hook) await hook(run);
         const result = await stepFn({ run, outputs, priority });
         const merged = jsonSafe({ ...outputs, ...(result.outputs ?? {}) });
-        const marketId = typeof (merged as any).marketId === 'string' ? (merged as any).marketId : run.marketId;
+        // Never write back a stale in-memory null: leave the column untouched when no step output carries a marketId.
+        const marketId = typeof (merged as any).marketId === 'string' ? (merged as any).marketId : (run.marketId ?? undefined);
         if (result.next === 'SKIPPED' || result.next === 'CANCELLED') {
           if (outputs.reservationId && !run.marketId) {
             await releaseReservation(outputs.reservationId, `saga-${String((merged as any).skipReason ?? result.next)}`).catch(() => {});
