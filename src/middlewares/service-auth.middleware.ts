@@ -1,3 +1,4 @@
+import { named } from '../utils/named.util';
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
@@ -68,6 +69,10 @@ function keys(): string[] {
 
 /** Rejects requests without a valid, fresh service signature (401). */
 export function requireServiceAuth(opts: { now?: () => number } = {}): RequestHandler {
+  return named('requireServiceAuth', requireServiceAuthImpl(opts));
+}
+
+function requireServiceAuthImpl(opts: { now?: () => number } = {}): RequestHandler {
   const now = opts.now ?? Date.now;
   return (req: Request, res: Response, next: NextFunction): void => {
     const candidates = keys();

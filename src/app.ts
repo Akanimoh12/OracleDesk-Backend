@@ -148,7 +148,6 @@ app.use('/sep7', sep7Router);
 
 // ─── API Routes ───
 app.use('/api/v1', router);
-app.use('/internal', router);
 
 // ─── 404 Handler ───
 app.use((_req, res) => {

@@ -1,3 +1,4 @@
+import { named } from '../utils/named.util';
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { config } from '../config';
@@ -161,6 +162,13 @@ function auditAdminRequest(req: Request, user: JwtPayload, permission: AdminPerm
  * permissions. Database errors fail closed.
  */
 export function requirePermission(
+  permission: AdminPermission,
+  opts: { audit?: boolean } = {},
+): (req: Request, res: Response, next: NextFunction) => void {
+  return named(`requirePermission(${permission})`, requirePermissionImpl(permission, opts));
+}
+
+function requirePermissionImpl(
   permission: AdminPermission,
   opts: { audit?: boolean } = {},
 ): (req: Request, res: Response, next: NextFunction) => void {

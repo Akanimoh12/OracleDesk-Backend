@@ -1,3 +1,4 @@
+import { named } from '../utils/named.util';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { prisma } from '../lib/prisma';
@@ -216,6 +217,10 @@ function captureAndStore(res: Response, id: string): void {
 }
 
 export function idempotent(opts: { required?: boolean; ttlHours?: number; lockSeconds?: number } = {}): RequestHandler {
+  return named(opts.required ? 'idempotent(required)' : 'idempotent', idempotentImpl(opts));
+}
+
+function idempotentImpl(opts: { required?: boolean; ttlHours?: number; lockSeconds?: number } = {}): RequestHandler {
   const ttlMs = (opts.ttlHours ?? DEFAULT_TTL_HOURS) * 3_600_000;
   const lockMs = (opts.lockSeconds ?? DEFAULT_LOCK_SECONDS) * 1_000;
 
