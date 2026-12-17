@@ -8,6 +8,7 @@ import { setupTestEnv } from './helpers/env';
 setupTestEnv();
 
 import { xdr } from '@stellar/stellar-sdk';
+import { fakeHoldDelegate } from './helpers/fake-holds';
 
 const ROOT = join(__dirname, '..', '..');
 
@@ -492,7 +493,9 @@ test('runtime spec monitor: transient unverifiable backs off without pausing; br
   const controls = await import('../src/services/agent-controls.service');
   const { prisma } = await import('../src/lib/prisma');
 
-  // Stub minimal agent_controls table
+  // Stub minimal agent_controls and agent_control_holds tables
+  const holds = fakeHoldDelegate();
+  (prisma as any).agentControlHold = holds;
   const controlRows = new Map<string, any>(
     ['ALL', 'MARKET_MAKER', 'TRADER'].map((s) => [
       s,
@@ -501,6 +504,7 @@ test('runtime spec monitor: transient unverifiable backs off without pausing; br
   );
   (prisma as any).$transaction = async (fn: any) =>
     fn({
+      agentControlHold: holds,
       $queryRawUnsafe: async (_sql: string, scope: string) => [{ ...controlRows.get(scope)! }],
       agentControl: {
         update: async ({ where, data }: any) => {
@@ -516,7 +520,6 @@ test('runtime spec monitor: transient unverifiable backs off without pausing; br
   (prisma.agentControl as any).findMany = async ({ where }: any) =>
     where.scope.in.map((s: string) => ({ ...controlRows.get(s)! }));
 
-  controls.clearMemoryHoldsForTest();
   const alerts: Array<{ key: string; level: string }> = [];
   const fakeAlerts = {
     async send(key: string, alert: { level: string }) {
@@ -578,6 +581,5 @@ test('runtime spec monitor: transient unverifiable backs off without pausing; br
   assert.equal(controlRows.get('MARKET_MAKER')!.paused, false);
 
   void computeSpecCompat;
-  controls.clearMemoryHoldsForTest();
   monitor.resetSpecMonitorForTest();
 });

@@ -143,44 +143,12 @@ export function effectiveFromRows(
   return { paused: false, version };
 }
 
-// In-memory hold mirror synced with agent_control_holds (also backs unit tests
-// whose Prisma test double only stubs agent_controls).
-const memoryHolds = new Map<string, ControlHoldRow>();
-
-function holdKey(scope: ControlScope, source: string): string {
-  return `${scope}:${source}`;
-}
-
-interface HoldPrismaDelegate {
-  findMany(args?: unknown): Promise<ControlHoldRow[]>;
-  upsert(args: unknown): Promise<ControlHoldRow>;
-  updateMany(args: unknown): Promise<{ count: number }>;
-  deleteMany(args: unknown): Promise<{ count: number }>;
-}
-
-function holdDelegate(client: unknown = prisma): HoldPrismaDelegate | null {
-  const d = (client as { agentControlHold?: HoldPrismaDelegate } | null)?.agentControlHold;
-  return d && typeof d.findMany === 'function' ? d : null;
-}
-
+/** Holds live only in `agent_control_holds`; a read error must reach the caller. */
 export async function readHolds(scopes?: ControlScope[]): Promise<ControlHoldRow[]> {
-  const delegate = holdDelegate();
-  if (delegate) {
-    try {
-      const rows = await delegate.findMany(
-        scopes ? { where: { scope: { in: scopes as any } } } : undefined,
-      );
-      return rows;
-    } catch {
-      // Fall through to in-memory mirror when table is unmocked in unit tests.
-    }
-  }
-  const all = [...memoryHolds.values()];
-  return scopes ? all.filter((h) => scopes.includes(h.scope)) : all;
-}
-
-export function clearMemoryHoldsForTest(): void {
-  memoryHolds.clear();
+  const rows = await prisma.agentControlHold.findMany(
+    scopes ? { where: { scope: { in: scopes } } } : undefined,
+  );
+  return rows as ControlHoldRow[];
 }
 
 const COLUMNS = '"scope"::text AS "scope", "paused", "reason", "source", "pausedUntil", "pausedBy", "version"';
@@ -399,9 +367,7 @@ export async function resumeAgent(scope: ControlScope, p: { actor: string; reaso
 
   const remainingHolds = (await readHolds([scope])).filter((h) => !(p.actor !== 'system' && h.source === 'operator'));
   if (p.actor !== 'system') {
-    memoryHolds.delete(holdKey(scope, 'operator'));
-    const del = holdDelegate();
-    if (del) await del.deleteMany({ where: { scope: scope as any, source: 'operator' } }).catch(() => undefined);
+    await prisma.agentControlHold.deleteMany({ where: { scope, source: 'operator' } });
   }
 
   const resumed = await prisma.$transaction(async (tx) => {
@@ -478,32 +444,14 @@ export async function placeControlHold(
     ackRequired: Boolean(p.ackRequired),
     ackedBy: null,
   };
-  memoryHolds.set(holdKey(scope, p.source), hold);
-
-  const del = holdDelegate();
-  if (del) {
-    await del
-      .upsert({
-        where: { scope_source: { scope: scope as any, source: p.source } },
-        create: {
-          scope: scope as any,
-          source: p.source,
-          reason: p.reason,
-          createdAt: now,
-          ackRequired: Boolean(p.ackRequired),
-          ackedBy: null,
-        },
-        update: {
-          reason: p.reason,
-          ackRequired: Boolean(p.ackRequired),
-          ackedBy: null,
-        },
-      })
-      .catch(() => undefined);
-  }
-
   const changed = await prisma.$transaction(async (tx) => {
     const before = await lockRow(tx, scope);
+    // Same transaction as the summary row, so neither can exist without the other.
+    await tx.agentControlHold.upsert({
+      where: { scope_source: { scope, source: p.source } },
+      create: { scope, source: p.source, reason: p.reason, createdAt: now, ackRequired: hold.ackRequired },
+      update: { reason: p.reason, ackRequired: hold.ackRequired, ackedBy: null },
+    });
     const keepExistingSummary =
       isActivePause(before, now) && before.source === 'operator' && p.source !== 'operator';
     const data = keepExistingSummary
@@ -548,20 +496,7 @@ export async function placeControlHold(
 
 /** Marks all holds for `source` acknowledged by `actor`. */
 export async function acknowledgeControlHolds(source: PauseSource, actor: string): Promise<ControlHoldRow[]> {
-  for (const [k, h] of memoryHolds) {
-    if (h.source === source) {
-      memoryHolds.set(k, { ...h, ackedBy: actor });
-    }
-  }
-  const del = holdDelegate();
-  if (del) {
-    await del
-      .updateMany({
-        where: { source },
-        data: { ackedBy: actor },
-      })
-      .catch(() => undefined);
-  }
+  await prisma.agentControlHold.updateMany({ where: { source }, data: { ackedBy: actor } });
   const all = await readHolds();
   return all.filter((h) => h.source === source);
 }
@@ -576,14 +511,8 @@ export async function releaseControlHold(
   actor = 'system',
   reason?: string,
 ): Promise<boolean> {
-  const existed = memoryHolds.delete(holdKey(scope, source));
-  const del = holdDelegate();
-  let dbDeleted = 0;
-  if (del) {
-    const res = await del.deleteMany({ where: { scope: scope as any, source } }).catch(() => ({ count: 0 }));
-    dbDeleted = res.count;
-  }
-  if (!existed && dbDeleted === 0) return false;
+  const { count } = await prisma.agentControlHold.deleteMany({ where: { scope, source } });
+  if (count === 0) return false;
 
   const remaining = await readHolds([scope]);
   const resumed = await prisma.$transaction(async (tx) => {

@@ -57,6 +57,7 @@ async function harness(opts: { shares?: bigint; held?: bigint; direction?: 'YES'
     realisedCollateralRaw: state.position.realisedCollateralRaw, realisedPnlRaw: state.position.realisedPnlRaw,
   }];
   (prisma.agentLog.create as any) = async () => ({});
+  (prisma.chainTransaction.findMany as any) = async () => [];
 
   (chain as any).getPosition = async () => (direction === 'YES' ? { yes: state.held, no: 0n } : { yes: 0n, no: state.held });
   (chain as any).getOnChainMarket = async () => { state.marketReads++; return RESERVES; };
@@ -304,4 +305,16 @@ test('stop-loss in runTraderCycle calls exitPosition, not closePosition', async 
   await runTraderCycle();
   assert.deepEqual(exited, [{ id: 'p9', opts: { reason: 'STOP_LOSS' } }]);
   assert.equal(closed, 0);
+});
+
+test('a stuck exit waits while its own transaction is in flight (#486)', async () => {
+  const { exitPosition } = await import('../src/services/exit.service');
+  const { prisma } = await import('../src/lib/prisma');
+  const { state, ChainError } = await harness();
+  state.sellImpl = async () => { throw new ChainError('agent_sell submission failed', null, { cause: 'timeout' }); };
+  await exitPosition('p1', { reason: 'STOP_LOSS' });
+  (prisma.chainTransaction.findMany as any) = async () => [{ status: 'SUBMITTED', handledAt: null }];
+  const blocked = await exitPosition('p1', { reason: 'STOP_LOSS' });
+  assert.equal(blocked.code, 'EXIT_PENDING_RECONCILE');
+  assert.equal(state.sellCalls.length, 1);
 });

@@ -118,8 +118,7 @@ export async function recordTreasuryOperation(req: Request, res: Response): Prom
 }
 
 export async function cancelTreasuryOperation(req: Request, res: Response): Promise<void> {
-  await cancelOperation(String(req.params.id), actor(req));
-  sendSuccess(res, { cancelled: true });
+  sendSuccess(res, await cancelOperation(String(req.params.id), actor(req)));
 }
 
 export async function issueOperationSep7(req: Request, res: Response): Promise<void> {

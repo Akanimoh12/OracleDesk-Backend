@@ -31,7 +31,7 @@ import { onShutdown, runShutdown } from './lib/shutdown-coordinator';
 import { memoryEventBus, redisEventBus } from './lib/event-bus';
 import { startFanout, startLocalFanout } from './lib/fanout';
 import { setControlEmitter } from './services/agent-controls.service';
-import { attachSessionLifecycle, setRealtime, socketAuthMiddleware } from './lib/socket-auth';
+import { attachSessionLifecycle, setRealtime, socketAuthMiddleware, emitAgentControl } from './lib/socket-auth';
 import { health } from './services/health.service';
 import {
   clientIp,
@@ -290,7 +290,7 @@ async function bootstrap(): Promise<void> {
 
     // Make io accessible via app
     app.set('io', io);
-    setControlEmitter((event, payload) => activeIo.emit(event, payload));
+    setControlEmitter((_event, payload) => emitAgentControl(activeIo, payload));
 
     io.on('connection', async (socket) => {
       if (Math.random() < config.SOCKET_LOG_SAMPLE_RATE) {

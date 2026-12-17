@@ -539,6 +539,19 @@ model AgentControlEvent {
   @@map("agent_control_events")
 }
 
+/// Why a scope is held, one row per (scope, source) (#322).
+model AgentControlHold {
+  scope       AgentControlScope
+  source      String
+  reason      String
+  createdAt   DateTime          @default(now()) @db.Timestamptz(3)
+  ackRequired Boolean           @default(false)
+  ackedBy     String?
+
+  @@id([scope, source])
+  @@map("agent_control_holds")
+}
+
 /// Structured AI reasoning trace for every decision
 model ReasoningTrace {
   id                  String            @id @default(uuid())
@@ -1098,7 +1111,7 @@ model AdminOperation {
   signedXdr       String?
   signatures      Json     @default("[]")
   weightCollected Int      @default(0)
-  /// PREPARED | PARTIALLY_SIGNED | READY | SUBMITTED | SUCCESS | FAILED | EXPIRED | CANCELLED
+  /// PREPARED | PARTIALLY_SIGNED | READY | SUBMITTING | SUBMITTED | SUCCESS | FAILED | EXPIRED | CANCELLING | CANCELLED
   status          String
   resultXdr       String?
   ledger          Int?

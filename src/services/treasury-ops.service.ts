@@ -902,8 +902,9 @@ export async function addSignature(
 
   const accepted = acceptSignatures(row, incomingTx, admin, now, addedBy, channel);
 
-  await prisma.adminOperation.update({
-    where: { id: row.id },
+  // Compare-and-set: a cancel that landed meanwhile must not be overwritten.
+  const saved = await prisma.adminOperation.updateMany({
+    where: { id: row.id, status: { in: ['PREPARED', 'PARTIALLY_SIGNED'] } },
     data: {
       signedXdr: accepted.signedXdr,
       signatures: accepted.signatures as unknown as object,
@@ -911,6 +912,9 @@ export async function addSignature(
       status: accepted.status,
     },
   });
+  if (saved.count !== 1) {
+    throw new AppError(409, 'ADMIN_OP_NOT_SIGNABLE', 'Operation changed while signing');
+  }
   if (accepted.status === 'READY') {
     await revokeOpenSep7Requests(row.id);
   }
@@ -1140,8 +1144,8 @@ export async function handleSep7Callback(
     if (claimed.count !== 1) {
       throw new AppError(410, 'SEP7_TOKEN_INVALID', 'Signing request is no longer valid');
     }
-    await tx.adminOperation.update({
-      where: { id: row.id },
+    const saved = await tx.adminOperation.updateMany({
+      where: { id: row.id, status: { in: ['PREPARED', 'PARTIALLY_SIGNED'] } },
       data: {
         signedXdr: accepted.signedXdr,
         signatures: accepted.signatures as unknown as object,
@@ -1149,6 +1153,9 @@ export async function handleSep7Callback(
         status: accepted.status,
       },
     });
+    if (saved.count !== 1) {
+      throw new AppError(409, 'ADMIN_OP_NOT_SIGNABLE', 'Operation changed while signing');
+    }
     if (accepted.status === 'READY') {
       await tx.sep7Request.updateMany({
         where: { operationId: row.id, status: 'ISSUED' },
@@ -1200,13 +1207,32 @@ export async function submitOperation(
     throw new AppError(403, 'TESTNET_ONLY', 'Admin submission is testnet-only');
   }
 
-  const result = deps.submit
-    ? await deps.submit(row.signedXdr)
-    : await submitToRpc(row.signedXdr);
+  // Only one of a concurrent submit and cancel can move the row out of READY.
+  const claimed = await prisma.adminOperation.updateMany({
+    where: { id: row.id, status: 'READY' },
+    data: { status: 'SUBMITTING' },
+  });
+  if (claimed.count !== 1) {
+    throw new AppError(409, 'ADMIN_OP_NOT_READY', 'Operation is no longer ready');
+  }
+
+  let result: Awaited<ReturnType<typeof submitToRpc>>;
+  try {
+    result = deps.submit
+      ? await deps.submit(row.signedXdr)
+      : await submitToRpc(row.signedXdr);
+  } catch (err) {
+    // The send may have reached the network, so the outcome is unknown.
+    await prisma.adminOperation.updateMany({
+      where: { id: row.id, status: 'SUBMITTING' },
+      data: { status: 'SUBMITTED' },
+    });
+    throw err;
+  }
 
   const success = result.status === 'SUCCESS';
-  await prisma.adminOperation.update({
-    where: { id: row.id },
+  await prisma.adminOperation.updateMany({
+    where: { id: row.id, status: 'SUBMITTING' },
     data: {
       status: success ? 'SUCCESS' : 'FAILED',
       resultXdr: result.resultXdr,
@@ -1260,15 +1286,38 @@ export async function recordSubmitted(operationId: string, txHash: string, actor
   await audit(row.id, success ? 'SUCCESS' : 'SUBMITTED', actor, { txHash });
 }
 
-export async function cancelOperation(operationId: string, actor: string): Promise<void> {
+/**
+ * Unsigned operations are cancelled outright. A READY envelope stays valid on
+ * the network until its time bound, so it is only marked CANCELLING.
+ */
+export async function cancelOperation(operationId: string, actor: string) {
   const row = await prisma.adminOperation.findUnique({ where: { id: operationId } });
   if (!row) throw new AppError(404, 'ADMIN_OP_NOT_FOUND', 'Admin operation not found');
-  if (['SUBMITTED', 'SUCCESS', 'FAILED', 'EXPIRED'].includes(row.status)) {
-    throw new AppError(409, 'ADMIN_OP_NOT_CANCELLABLE', `Operation is ${row.status}`);
+
+  let status = 'CANCELLED';
+  const unsigned = await prisma.adminOperation.updateMany({
+    where: { id: row.id, status: { in: ['PREPARED', 'PARTIALLY_SIGNED'] } },
+    data: { status },
+  });
+  if (unsigned.count !== 1) {
+    status = 'CANCELLING';
+    const signed = await prisma.adminOperation.updateMany({
+      where: { id: row.id, status: 'READY' },
+      data: { status },
+    });
+    if (signed.count !== 1) {
+      throw new AppError(409, 'ADMIN_OP_NOT_CANCELLABLE', 'Operation is no longer cancellable');
+    }
   }
-  await prisma.adminOperation.update({ where: { id: row.id }, data: { status: 'CANCELLED' } });
   await revokeOpenSep7Requests(row.id);
-  await audit(row.id, 'CANCELLED', actor);
+  await audit(row.id, status, actor);
+  return getOperation(row.id);
+}
+
+/** A cancelled operation must not hand out an envelope that could still be sent. */
+function redactCancelled<T extends { status: string; signedXdr: string | null; signatures: unknown }>(row: T): T {
+  if (row.status !== 'CANCELLING' && row.status !== 'CANCELLED') return row;
+  return { ...row, signedXdr: null, signatures: [] };
 }
 
 export async function getOperation(operationId: string) {
@@ -1293,7 +1342,7 @@ export async function getOperation(operationId: string) {
       sep7ExpiresAt: req?.expiresAt ? new Date(req.expiresAt).toISOString() : null,
     };
   });
-  return { ...row, signers };
+  return { ...redactCancelled(row), signers };
 }
 
 export async function listOperations(page: number, limit: number) {
@@ -1301,5 +1350,5 @@ export async function listOperations(page: number, limit: number) {
     prisma.adminOperation.findMany({ orderBy: { createdAt: 'desc' }, skip: (page - 1) * limit, take: limit }),
     prisma.adminOperation.count(),
   ]);
-  return { rows, total };
+  return { rows: rows.map(redactCancelled), total };
 }

@@ -2049,9 +2049,17 @@ Emitted once when the indexer finishes catching up from an older ledger cursor:
 ```
 Clients should use this event as a signal to refetch REST state.
 
+### `AGENT_STATUS`
+
+Emitted to every client when a pause is set, lifted or expires.
+
+```json
+{ "scope": "TRADER", "paused": true, "until": "2026-10-18T16:00:00.000Z" }
+```
+
 ### `AGENT_CONTROL_CHANGED`
 
-Emitted when a pause is set, a pause is lifted or a timed pause expires.
+Admins only (the `admins` room). Emitted when a pause is set, a pause is lifted or a timed pause expires.
 
 ```json
 { "scope": "TRADER", "paused": true, "reason": "Daily drawdown 3.10% reached the 3% limit", "until": "2026-10-18T16:00:00.000Z" }
