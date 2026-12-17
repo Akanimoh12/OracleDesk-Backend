@@ -618,6 +618,11 @@ model ReasoningTrace {
   /// CHECK: reasoning_traces_publish_inner_tx_hash_format (publishInnerTxHash IS NULL OR 64 hex chars)
   /// Inner (pre-fee-bump) hash of the publish transaction (#38).
   publishInnerTxHash  String?
+  /// Ledger seconds at which the registry published the trace (TracePublished.published_at) (#459).
+  publishedAtTs       BigInt?
+  publishedAt         DateTime?
+  /// Agent that published the trace on-chain (TracePublished.agent) (#459).
+  publisherAgent      String?
   verified            Boolean           @default(false)
   isPublic            Boolean           @default(false)
   previewSources      Json?             // First 2 sources (free preview)
@@ -652,6 +657,7 @@ model ReasoningTrace {
   @@index([marketId, createdAt])
   @@index([verdict, verdictCheckedAt])
   @@index([agentWallet])
+  @@index([publisherAgent, publishedAtTs])
   /// Retention (#73) keeps signals cited by a trace: `sourcesUsed @> [{"signalId": …}]`.
   @@index([sourcesUsed(ops: JsonbPathOps)], type: Gin)
   @@map("reasoning_traces")
