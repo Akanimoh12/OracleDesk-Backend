@@ -13,7 +13,7 @@ ALTER TABLE "transparency_reports" ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAM
 UPDATE "transparency_reports"
 SET
   "status" = CASE WHEN "onChainTraceId" IS NOT NULL THEN 'PUBLISHED' ELSE 'DRY_RUN' END,
-  "bytes" = convert_to("report"::text, 'UTF8'),
+  "bytes" = convert_to(format('%s', "report"), 'UTF8'),
   "periodStart" = ("date"::date AT TIME ZONE 'UTC'),
   "periodEnd" = (("date"::date + interval '1 day' - interval '1 millisecond') AT TIME ZONE 'UTC'),
   "updatedAt" = COALESCE("createdAt", now())
