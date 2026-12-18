@@ -133,6 +133,8 @@ export interface AuditSnapshot {
   sidePositions(): Promise<SidePositionRow[]>;
   confirmedBuyTracesWithoutTrade(): Promise<TracePublicationRow[]>;
   closedPositionsWithStaleMark(): Promise<ClosedPositionStaleMarkRow[]>;
+  /** Sides (`${onChainMarketId}:${direction}`) that have an ORPHAN_MARKET external fill (#392). */
+  orphanMarketFillSides?(): Promise<Set<string>>;
   /** The subset of `refIds` with a non-terminal chain_transactions row. */
   inFlightRefIds(refIds: string[]): Promise<Set<string>>;
   /** Indexer cursor (last fully indexed ledger) as of the snapshot. */
@@ -474,15 +476,30 @@ export const sharesMismatch: Invariant = {
   id: 'SHARES_MISMATCH',
   severity: 'CRITICAL',
   async find(db) {
+    const orphanSides = (await db.orphanMarketFillSides?.()) ?? new Set<string>();
     const sides = new Map<string, SidePositionRow[]>();
     for (const p of await db.sidePositions()) {
       const key = `${p.onChainMarketId}:${p.direction}`;
       sides.set(key, [...(sides.get(key) ?? []), p]);
     }
     const out: Candidate[] = [];
+    const emittedOrphans = new Set<string>();
     for (const [key, rows] of sides) {
       const first = rows[0];
       const base = { marketId: first.marketId, onChainMarketId: first.onChainMarketId.toString(), direction: first.direction };
+      if (orphanSides.has(key)) {
+        emittedOrphans.add(key);
+        out.push({
+          invariant: 'SHARES_UNATTRIBUTED',
+          severity: 'HIGH',
+          subjectType: 'market_side',
+          subjectId: key,
+          evidence: { ...base, reason: 'ORPHAN_MARKET external fill present' },
+          core: { reason: 'ORPHAN_MARKET' },
+          suggestedRepair: null,
+        });
+        continue;
+      }
       const legacy = rows.filter((r) => r.sharesRaw == null).map((r) => r.id).sort();
       if (legacy.length > 0) {
         // A pre-#78 row has no share count: the side cannot be compared.
@@ -516,6 +533,19 @@ export const sharesMismatch: Invariant = {
           updatedAt: [...rows.flatMap((r) => [r.updatedAt, r.tradeUpdatedAt]), ...exits.map((e) => e.createdAt)],
           exitSubmitted: exits.some((e) => e.status === 'SUBMITTED'),
         },
+      });
+    }
+    for (const key of orphanSides) {
+      if (emittedOrphans.has(key)) continue;
+      const [onChainMarketId, direction] = key.split(':');
+      out.push({
+        invariant: 'SHARES_UNATTRIBUTED',
+        severity: 'HIGH',
+        subjectType: 'market_side',
+        subjectId: key,
+        evidence: { onChainMarketId, direction, reason: 'ORPHAN_MARKET external fill present' },
+        core: { reason: 'ORPHAN_MARKET' },
+        suggestedRepair: null,
       });
     }
     return out;

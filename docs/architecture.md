@@ -1503,3 +1503,16 @@ field are present they must match exactly; disagreement fails closed with
 ### Trader trace execution state (#448)
 
 `reasoning_traces.executionState` is `NOT_APPLICABLE` (market-maker traces), `AWAITING_EXECUTION` (a trader trace written before its order), `EXECUTED` or `RETRACTED`. `markTraceExecuted` and `retractTrace` in `trace-execution.service.ts` are compare-and-set on `AWAITING_EXECUTION`, so repeats are no-ops. Retract only on a definitive non-execution (rejected, cancelled, dry-run, permanent failure); a pending chain submission must leave the trace awaiting. `RETRACTED` traces are excluded from `GET /traces`, calibration and source-weight fitting. Rolling back: the columns are additive; drop the three filters to restore the old behaviour.
+
+### External runtime fills (#392)
+
+External runtimes (such as `agentd` in `OracleDesk-SmartContract`) can trade the shared treasury contract directly via `treasury.agent_buy` / `agent_sell`, emitting `marketCore/Trade` (with `trader = CONTRACTS.treasury`) and `treasury/TradeAuthorized` events without going through the backend outbox.
+
+At the end of `backfillEvents`, `attributeTreasuryTrades` (`src/services/external-fills.service.ts`, gated by `EXTERNAL_FILL_ATTRIBUTION_ENABLED` and `EXTERNAL_FILL_GRACE_LEDGERS`, default `12`) classifies treasury `Trade` events behind the grace window:
+- **BACKEND**: `txHash` matches any `chain_transactions` row (`hash`, `landedHash`, or `feeBumpHashes`) or a legacy `BACKEND` `Trade` row.
+- **ORPHAN_MARKET**: no matching `Market` row exists yet; retried on subsequent passes until the market is synced.
+- **EXTERNAL**: booked idempotently under `pg_advisory_xact_lock('treasury-side:<marketId>:<outcome>')` and `external_treasury_fills.chainEventId`:
+  - Buys create `Trade` and `Position` rows with `origin = 'EXTERNAL_RUNTIME'`, `sharesRaw`, `costBasisRaw = collateral - fee`, and `feesPaidRaw = fee`.
+  - Sells reduce `OPEN` `EXTERNAL_RUNTIME` positions on that side oldest first, recording `overflowSharesRaw` and logging `EXTERNAL_SELL_EXCEEDS_EXTERNAL_HOLDINGS` without ever touching `BACKEND` positions.
+
+Portfolio totals (`getPortfolioSummary`) and trader exposure/drawdown checks include both origins (with `externalDeployedCapital` and `externalOpenPositions` broken out separately), `exitPosition` refuses `EXTERNAL_RUNTIME` positions with `POSITION_EXTERNAL`, and the money audit ignores `EXTERNAL_RUNTIME` trades in outbox invariants while checking every traded side in `SHARES_MISMATCH` (or `SHARES_UNATTRIBUTED` when an `ORPHAN_MARKET` fill is present).

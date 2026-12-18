@@ -263,6 +263,8 @@ export interface PortfolioSummary {
   /** Spendable treasury cash (`min(liquid - queueReserved, dailyHeadroom)` or `available_capital`); null when unread. */
   availableCapital: number | null;
   openPositions: number;
+  externalDeployedCapital?: number;
+  externalOpenPositions?: number;
   totalPnl: number;
   dailyPnl: number;
   builderFeesEarned: number;

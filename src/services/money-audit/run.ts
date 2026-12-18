@@ -364,7 +364,7 @@ export function prismaSnapshot(tx: Tx): AuditSnapshot {
       const trades = await tx.$queryRaw<RawTrade[]>`
         SELECT t.id, t."marketId", t.direction::text AS direction, t.status::text AS status, t."txHash", t."innerTxHash", t."createdAt", t."updatedAt"
         FROM trades t
-        WHERE t.status = 'EXECUTED' AND t."txHash" IS NOT NULL
+        WHERE t.status = 'EXECUTED' AND t.origin = 'BACKEND' AND t."txHash" IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM chain_transactions c WHERE c.kind = 'trade.buy' AND c."refId" = t.id AND c.status = 'SUCCESS')`;
       return withTradeOutbox(tx, trades);
     },
@@ -379,7 +379,7 @@ export function prismaSnapshot(tx: Tx): AuditSnapshot {
       const trades = await tx.$queryRaw<RawTrade[]>`
         SELECT t.id, t."marketId", t.direction::text AS direction, t.status::text AS status, t."txHash", t."innerTxHash", t."createdAt", t."updatedAt"
         FROM trades t
-        WHERE t.status = 'EXECUTED' AND NOT EXISTS (SELECT 1 FROM positions p WHERE p."tradeId" = t.id)`;
+        WHERE t.status = 'EXECUTED' AND t.origin = 'BACKEND' AND NOT EXISTS (SELECT 1 FROM positions p WHERE p."tradeId" = t.id)`;
       return withTradeOutbox(tx, trades);
     },
     async unhandledTerminalOutbox(updatedBefore) {
@@ -420,8 +420,35 @@ export function prismaSnapshot(tx: Tx): AuditSnapshot {
         FROM positions p
         JOIN markets m ON m.id = p."marketId"
         JOIN trades t ON t.id = p."tradeId"
-        WHERE m."onChainMarketId" IS NOT NULL`;
+        WHERE m."onChainMarketId" IS NOT NULL
+        UNION ALL
+        SELECT ('ext-side:' || f."onChainMarketId"::text || ':' || f.outcome::text) AS id,
+               COALESCE(m.id, f."onChainMarketId"::text) AS "marketId",
+               f."onChainMarketId",
+               f.outcome::text AS direction,
+               'OPEN' AS status,
+               NULL AS "closeReason",
+               '0' AS "sharesRaw",
+               '' AS "tradeId",
+               MIN(f."createdAt") AS "updatedAt",
+               MIN(f."createdAt") AS "tradeUpdatedAt",
+               '[]'::json AS exits
+        FROM external_treasury_fills f
+        LEFT JOIN markets m ON m."onChainMarketId" = f."onChainMarketId"
+        WHERE NOT EXISTS (
+          SELECT 1 FROM positions p2
+          JOIN markets m2 ON m2.id = p2."marketId"
+          WHERE m2."onChainMarketId" = f."onChainMarketId" AND p2.direction = f.outcome
+        )
+        GROUP BY f."onChainMarketId", f.outcome, m.id`;
       return rows.map((r) => ({ ...r, exits: r.exits.map((e) => ({ id: e.id, status: e.status, createdAt: epochMs(e.createdAtMs) })) }));
+    },
+    async orphanMarketFillSides() {
+      const rows = await tx.$queryRaw<Array<{ onChainMarketId: bigint; outcome: string }>>`
+        SELECT DISTINCT "onChainMarketId", outcome::text AS outcome
+        FROM external_treasury_fills
+        WHERE status = 'ORPHAN_MARKET'`;
+      return new Set(rows.map((r) => `${r.onChainMarketId}:${r.outcome}`));
     },
     async confirmedBuyTracesWithoutTrade() {
       const rows = await tx.$queryRaw<Array<{

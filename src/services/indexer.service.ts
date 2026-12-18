@@ -833,6 +833,14 @@ export async function backfillEvents(
       .catch((err) =>
         logger.warn({ err: err instanceof Error ? err.message : err }, 'Indexer: dirty wallet PnL repair failed'),
       );
+    // Attribute treasury Trade events from external runtimes (#392)
+    if (config.EXTERNAL_FILL_ATTRIBUTION_ENABLED) {
+      await import('./external-fills.service')
+        .then((m) => m.attributeTreasuryTrades({ limit: 200, graceLedgers: config.EXTERNAL_FILL_GRACE_LEDGERS }))
+        .catch((err) =>
+          logger.warn({ err: err instanceof Error ? err.message : err }, 'Indexer: external treasury fill attribution failed'),
+        );
+    }
     // Also covers rows left unpublished by an earlier outage, not just this run's.
     await publishPending(deps.emit).catch((err) =>
       logger.warn({ err: err instanceof Error ? err.message : err }, 'Indexer: publish pass failed'),
