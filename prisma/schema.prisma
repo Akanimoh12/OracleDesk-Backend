@@ -1429,9 +1429,13 @@ model ChainTransaction {
   attempts     Int @default(0)
   error        String?
   /// When the completion handler ran for a terminal status.
-  handledAt    DateTime? @db.Timestamptz(3)
-  createdAt    DateTime @default(now()) @db.Timestamptz(3)
-  updatedAt    DateTime @updatedAt @db.Timestamptz(3)
+  handledAt      DateTime? @db.Timestamptz(3)
+  /// Active Postgres row lease holder (#389), shared with admin console.
+  leaseHolder    String?   @map("lease_holder")
+  /// Database-time expiry for the active row lease (#389).
+  leaseExpiresAt DateTime? @map("lease_expires_at") @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(3)
 
   @@index([status])
   @@index([status, updatedAt])
@@ -1439,6 +1443,17 @@ model ChainTransaction {
   @@index([kind, refId])
   @@index([feeBumpHashes], type: Gin)
   @@map("chain_transactions")
+}
+
+/// Fenced cluster-wide worker leases backed by database time (#389).
+model WorkerLease {
+  name         String   @id
+  holder       String
+  fencingToken BigInt   @default(0) @map("fencing_token")
+  expiresAt    DateTime @map("expires_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @db.Timestamptz(3)
+
+  @@map("worker_leases")
 }
 
 /// Reservation ledger for rolling fee budgets. One reservation has one row per
