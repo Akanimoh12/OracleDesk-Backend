@@ -764,8 +764,10 @@ export const envObjectSchema = z
     PUBLIC_PORTFOLIO_DELAY_SECONDS: z.string().default('3600').transform(Number).pipe(z.number().int().min(0)),
     /** How long a PENDING buy with no outbox row yet still counts as in flight (#455). */
     TRADER_INFLIGHT_GRACE_MS: z.string().default('120000').transform(Number).pipe(z.number().int().min(0)),
-    /** Per-market analysis deadline in milliseconds. */
+    /** Per-market analysis deadline in milliseconds, measured from when that market's analysis starts. */
     TRADER_MARKET_DEADLINE_MS: z.string().default('30000').transform(Number).pipe(z.number().int().positive()),
+    /** Total scan budget in milliseconds for Step 4 of a trader cycle (#397). */
+    TRADER_SCAN_BUDGET_MS: z.string().default('300000').transform(Number).pipe(z.number().int().positive()),
     // ── Market-core TWAP and breakers (#292) ──────────────────────────────
     /** Window for the manipulation-resistant YES-price TWAP used by risk decisions. */
     TWAP_WINDOW_SECS: z.string().default('300').transform(Number).pipe(z.number().int().min(30).max(3600)),
@@ -1369,6 +1371,12 @@ export const envSchema = envObjectSchema
     }
     if (env.FEE_SPEND_ENFORCE && !env.FEE_SPEND_BUDGETS_JSON) {
       ctx.addIssue({ code: 'custom', path: ['FEE_SPEND_BUDGETS_JSON'], message: 'is required when FEE_SPEND_ENFORCE=true' });
+    }
+    if (env.TRADER_SCAN_BUDGET_MS >= env.CYCLE_DEADLINE_MS) {
+      ctx.addIssue({ code: 'custom', path: ['TRADER_SCAN_BUDGET_MS'], message: 'must be less than CYCLE_DEADLINE_MS' });
+    }
+    if (env.TRADER_SCAN_BUDGET_MS < env.TRADER_MARKET_DEADLINE_MS) {
+      ctx.addIssue({ code: 'custom', path: ['TRADER_SCAN_BUDGET_MS'], message: 'must be >= TRADER_MARKET_DEADLINE_MS' });
     }
   });
 
