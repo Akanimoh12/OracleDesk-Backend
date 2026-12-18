@@ -31,10 +31,21 @@ export async function getPortfolioSummary(budget: TreasuryBudget | null = null):
   // Monetary totals use raw base units. Float columns remain display-only for
   // API compatibility and are not mixed into portfolio accounting.
   let deployedRaw = 0n;
+  let externalDeployedRaw = 0n;
+  let externalOpenPositions = 0;
   let totalPnlRaw = 0n;
   for (const p of openPositions) {
     const costBasisRaw = p.costBasisRaw ?? p.trade?.collateralRaw ?? p.trade?.amountRaw;
-    if (costBasisRaw != null) deployedRaw += decimalToBigint(costBasisRaw);
+    if (costBasisRaw != null) {
+      const cost = decimalToBigint(costBasisRaw);
+      deployedRaw += cost;
+      if ((p as { origin?: string }).origin === 'EXTERNAL_RUNTIME') {
+        externalDeployedRaw += cost;
+      }
+    }
+    if ((p as { origin?: string }).origin === 'EXTERNAL_RUNTIME') {
+      externalOpenPositions++;
+    }
     totalPnlRaw += decimalToBigint(p.realisedPnlRaw);
     if (p.unrealisedPnlRaw != null) totalPnlRaw += decimalToBigint(p.unrealisedPnlRaw);
   }
@@ -43,6 +54,7 @@ export async function getPortfolioSummary(budget: TreasuryBudget | null = null):
     if (p.unrealisedPnlRaw != null) totalPnlRaw += decimalToBigint(p.unrealisedPnlRaw);
   }
   const deployedCapital = toDisplayUsdc(deployedRaw);
+  const externalDeployedCapital = toDisplayUsdc(externalDeployedRaw);
 
   // Daily PnL: positions closed or updated today
   const todayStart = dayjs().startOf('day').toDate();
@@ -60,10 +72,12 @@ export async function getPortfolioSummary(budget: TreasuryBudget | null = null):
         : parseFloat((available + deployedCapital).toFixed(2));
   return {
     totalUsdc,
-    deployedCapital:   parseFloat(deployedCapital.toFixed(2)),
-    availableCapital:  available === null ? null : parseFloat(available.toFixed(2)),
-    openPositions:     openPositions.length,
-    totalPnl:          parseFloat(toDisplayUsdc(totalPnlRaw).toFixed(2)),
+    deployedCapital:         parseFloat(deployedCapital.toFixed(2)),
+    availableCapital:        available === null ? null : parseFloat(available.toFixed(2)),
+    openPositions:           openPositions.length,
+    externalDeployedCapital: parseFloat(externalDeployedCapital.toFixed(2)),
+    externalOpenPositions,
+    totalPnl:                parseFloat(toDisplayUsdc(totalPnlRaw).toFixed(2)),
     dailyPnl:          parseFloat(toDisplayUsdc(dailyPnlRaw).toFixed(2)),
     builderFeesEarned: parseFloat((builderFees._sum.builderFee ?? 0).toFixed(2)),
     treasury: budget

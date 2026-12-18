@@ -97,7 +97,7 @@ function stubLiveWrite(h: Harness, c: ModuleContext) {
   controls.recordChainWriteOutcome = async () => undefined;
   const sequence = c.sequence as unknown as Record<string, unknown>;
   sequence.withSourceAccount = async (_account: string, fn: (ctx: unknown) => Promise<unknown>) =>
-    fn({ account: null, assertHeld: () => undefined, advanceSequence: async () => undefined, resync: async () => undefined });
+    fn({ account: null, assertHeld: () => undefined, advanceSequence: async () => undefined, reserveAllocated: async () => undefined, resync: async () => undefined });
   sequence.rebuildWithSequence = (built: unknown) => built;
   (h.requireSrc<Record<string, unknown>>('services/stellar/channels')).getChannelPool = () => ({ size: 0 });
   c.chain.setChainCache(c.chain.memoryChainCache());

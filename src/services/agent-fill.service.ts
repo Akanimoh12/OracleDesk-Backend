@@ -24,7 +24,7 @@ export interface FillCheckExpectation {
   kind: 'buy' | 'sell';
 }
 
-function outcomeTag(raw: unknown): 'Yes' | 'No' | null {
+export function outcomeTag(raw: unknown): 'Yes' | 'No' | null {
   if (!raw) return null;
   if (typeof raw === 'string') return raw === 'Yes' || raw === 'No' ? raw : null;
   if (typeof raw === 'object' && 'tag' in raw) {

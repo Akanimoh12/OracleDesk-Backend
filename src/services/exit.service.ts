@@ -422,7 +422,7 @@ async function applyConfirmedExit(
 /** Fills sharesRaw / costBasisRaw for a pre-#78 row from the on-chain balance. */
 async function backfillShares(position: LoadedPosition, held: bigint): Promise<LoadedPosition> {
   const others = (await prisma.position.findMany({
-    where: { marketId: position.marketId, direction: position.direction, status: 'OPEN', id: { not: position.id } },
+    where: { marketId: position.marketId, direction: position.direction, status: 'OPEN', origin: 'BACKEND', id: { not: position.id } },
     select: { id: true, size: true },
   })) as Array<{ id: string; size: number }>;
   const totalSize = position.size + others.reduce((acc, o) => acc + o.size, 0);
@@ -491,7 +491,7 @@ async function reconcileStuckExit(position: LoadedPosition, stuck: PositionExit)
 
     const held = await chainHeld(position.market.onChainMarketId!, position.direction);
     const others = (await prisma.position.findMany({
-      where: { marketId: position.marketId, direction: position.direction, status: 'OPEN', id: { not: position.id } },
+      where: { marketId: position.marketId, direction: position.direction, status: 'OPEN', origin: 'BACKEND', id: { not: position.id } },
       select: { sharesRaw: true },
     })) as Array<{ sharesRaw: any }>;
     const othersShares = others.reduce((acc, o) => acc + (o.sharesRaw == null ? 0n : decimalToBigint(o.sharesRaw)), 0n);
@@ -593,6 +593,9 @@ export async function exitPosition(
 
   let position = await loadPosition(positionId);
   if (!position) throw new AppError(404, 'POSITION_NOT_FOUND', 'Position not found');
+  if ((position as { origin?: string }).origin === 'EXTERNAL_RUNTIME') {
+    throw new AppError(409, 'POSITION_EXTERNAL', 'External runtime positions cannot be exited by the backend');
+  }
   if (position.status !== 'OPEN') throw new AppError(409, 'POSITION_CLOSED', 'Position is already closed');
   const onChainMarketId = position.market.onChainMarketId;
   if (onChainMarketId === null) {

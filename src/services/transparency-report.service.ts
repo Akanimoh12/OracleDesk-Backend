@@ -8,16 +8,20 @@
  * sentinel market id, and a row is persisted for the public index.
  */
 import dayjs from 'dayjs';
+import { v4 as uuidv4 } from 'uuid';
 import { Contract, xdr } from '@stellar/stellar-sdk';
 import utc from 'dayjs/plugin/utc';
 import { config } from '../config';
 import { CONTRACTS } from '../config/contracts';
 import { prisma } from '../lib/prisma';
 import { logger } from '../lib/logger';
+import { getCycleId } from '../lib/request-context';
 import { withTimeout } from '../lib/resilience';
+import { AppError } from '../middlewares/error.middleware';
 import { priceYesBps, collateralOutForShares, settleValue, type Settlement } from '../generated/fpmm';
 import type { Market as OnChainMarket, Position } from '../generated/market-core';
 import { agentSigner, rpcServer } from './stellar/clients';
+import { ChainPendingError } from './stellar/errors';
 import {
   getOnChainMarket,
   getPosition,
@@ -34,7 +38,10 @@ import {
   type AccountingFlag,
   type TreasuryAccounting,
 } from './treasury-accounting.service';
-import { pinAndPublishDocument, publishPinnedDocument } from './trace-publish.service';
+import { pinJson, prepareDocument } from './ipfs.service';
+import { anchorRefs } from './pin-ledger.service';
+import { publishPinnedDocument } from './trace-publish.service';
+import { raiseOpsAlert } from './ops-alerts/engine';
 import {
   DEFAULT_METHOD_DOC,
   createLiveReportChainReader,
@@ -590,49 +597,305 @@ export async function buildReportForDate(date: string, deps: ReportDeps = {}): P
   });
 }
 
-/** Daily job: build → pin → publish → persist. Re-publishes stored bytes after a crash. */
-export async function runReportJob(date = dayjs.utc().format('YYYY-MM-DD'), deps: ReportDeps = {}) {
+/** Previous UTC day in YYYY-MM-DD (#418). */
+export function defaultReportDate(now: Date = new Date()): string {
+  return dayjs.utc(now).subtract(1, 'day').format('YYYY-MM-DD');
+}
+
+/** Rejects any report date whose UTC day has not yet closed (#418). */
+export function assertPeriodClosed(date: string, now: Date = new Date()): void {
+  const periodEnd = dayjs.utc(date).endOf('day').toDate();
+  if (now.getTime() <= periodEnd.getTime()) {
+    throw new AppError(400, 'REPORT_PERIOD_OPEN', `Report period ${date} has not closed yet`, {
+      date,
+      periodEnd: periodEnd.toISOString(),
+      now: now.toISOString(),
+    });
+  }
+}
+
+/**
+ * Claims a per-date lease on `transparency_reports` so at most one runner
+ * builds/pins/publishes a given UTC day at a time (#418).
+ */
+export async function claimReportDate(
+  date: string,
+  owner: string,
+  ttlMs: number = config.REPORT_LEASE_TTL_MS,
+  opts: { dryRun?: boolean } = {},
+): Promise<'CLAIMED' | 'BUSY' | 'DONE'> {
+  const isDryRun = opts.dryRun ?? config.REPORT_MODE === 'dry-run';
+  const n = await prisma.$executeRaw`
+    UPDATE "transparency_reports"
+    SET "leaseOwner" = ${owner},
+        "leaseExpiresAt" = now() + (${ttlMs} * interval '1 millisecond')
+    WHERE "date" = ${date}
+      AND (
+        "status" NOT IN ('PUBLISHED', 'DRY_RUN')
+        OR ("status" = 'DRY_RUN' AND ${!isDryRun})
+      )
+      AND ("leaseExpiresAt" IS NULL OR "leaseExpiresAt" < now() OR "leaseOwner" = ${owner})
+  `;
+  if (Number(n) > 0) return 'CLAIMED';
+
+  const existing = await prisma.transparencyReport.findUnique({ where: { date } });
+  if (!existing) return 'CLAIMED';
+  if (existing.status === 'PUBLISHED') return 'DONE';
+  if (existing.status === 'DRY_RUN' && isDryRun) return 'DONE';
+  return 'BUSY';
+}
+
+/**
+ * Walks the tail of `REPORT_MARKET_ID` on the reasoning registry to detect an
+ * already-landed report trace matching `hash` before submitting a duplicate (#418).
+ */
+export async function findPublishedReportTrace(
+  hash: string,
+  reader: Pick<ReportChainReader, 'marketTraceCount' | 'marketTraceAt' | 'getTrace'> = createLiveReportChainReader(),
+): Promise<bigint | null> {
+  const count = await reader.marketTraceCount(REPORT_MARKET_ID);
+  const min = count > 5n ? count - 5n : 0n;
+  for (let i = count - 1n; i >= min; i--) {
+    const id = await reader.marketTraceAt(REPORT_MARKET_ID, i);
+    const trace = await reader.getTrace(id);
+    if (trace.trace_hash && Buffer.from(trace.trace_hash).toString('hex') === hash) {
+      return id;
+    }
+  }
+  return null;
+}
+
+async function countMatchingReportTraces(
+  hashes: Set<string>,
+  reader: Pick<ReportChainReader, 'marketTraceCount' | 'marketTraceAt' | 'getTrace'>,
+): Promise<number> {
+  try {
+    const count = await reader.marketTraceCount(REPORT_MARKET_ID);
+    const min = count > 10n ? count - 10n : 0n;
+    let matches = 0;
+    for (let i = count - 1n; i >= min; i--) {
+      const id = await reader.marketTraceAt(REPORT_MARKET_ID, i);
+      const trace = await reader.getTrace(id);
+      if (trace.trace_hash && hashes.has(Buffer.from(trace.trace_hash).toString('hex'))) {
+        matches++;
+      }
+    }
+    return matches;
+  } catch {
+    return 0;
+  }
+}
+
+export interface RunReportJobOptions {
+  owner?: string;
+  ttlMs?: number;
+  dryRun?: boolean;
+}
+
+async function renewLease(id: string, owner: string, ttlMs: number, now: Date) {
+  return new Date(now.getTime() + ttlMs);
+}
+
+async function loadOrBuild(
+  date: string,
+  owner: string,
+  ttlMs: number,
+  isDryRun: boolean,
+  deps: ReportDeps,
+) {
+  const now = deps.now?.() ?? new Date();
   const existing = await prisma.transparencyReport.findUnique({ where: { date } });
   if (existing) {
-    if (existing.onChainTraceId !== null) return existing;
-    // Crash between pin and publish (or a dry run that is being retried):
-    // re-publish the stored bytes, never recompute.
-    const published = await publishPinnedDocument({
-      cid: existing.cid,
-      hash: existing.hash,
-      action: 'report',
-      marketId: REPORT_MARKET_ID,
-    }, { dryRun: config.REPORT_MODE === 'dry-run' });
-    if (published.onChainTraceId === null) return existing;
-    return prisma.transparencyReport.update({
-      where: { id: existing.id },
+    if (existing.status === 'DRY_RUN' && !isDryRun) {
+      const report = await buildReportForDate(date, deps);
+      const docName = `oracledesk-report-${date}`;
+      const prepared = prepareDocument(report, docName);
+      return prisma.transparencyReport.update({
+        where: { id: existing.id },
+        data: {
+          anchorLedger: report.anchor.ledger,
+          cid: prepared.cid,
+          hash: prepared.hash,
+          bytes: Buffer.from(prepared.bytes),
+          consistency: report.consistency,
+          report: report as unknown as object,
+          status: 'BUILT',
+          mode: 'live',
+          leaseOwner: owner,
+          leaseExpiresAt: await renewLease(existing.id, owner, ttlMs, now),
+        },
+      });
+    }
+    return existing;
+  }
+
+  const report = await buildReportForDate(date, deps);
+  const docName = `oracledesk-report-${date}`;
+  const prepared = prepareDocument(report, docName);
+  const periodStart = dayjs.utc(date).startOf('day').toDate();
+  const periodEnd = dayjs.utc(date).endOf('day').toDate();
+  const initialStatus = isDryRun ? 'DRY_RUN' : 'BUILT';
+
+  try {
+    return await prisma.transparencyReport.create({
       data: {
-        onChainTraceId: published.onChainTraceId,
-        mode: published.mode,
+        date,
+        anchorLedger: report.anchor.ledger,
+        cid: prepared.cid,
+        hash: prepared.hash,
+        onChainTraceId: null,
+        mode: isDryRun ? 'dry-run' : 'live',
+        consistency: report.consistency,
+        report: report as unknown as object,
+        status: initialStatus,
+        bytes: Buffer.from(prepared.bytes),
+        publishTxHash: null,
+        leaseOwner: isDryRun ? null : owner,
+        leaseExpiresAt: isDryRun ? null : await renewLease('new', owner, ttlMs, now),
+        periodStart,
+        periodEnd,
+      },
+    });
+  } catch (err: any) {
+    if (err?.code === 'P2002') {
+      const raced = await prisma.transparencyReport.findUnique({ where: { date } });
+      if (raced) return raced;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Crash-safe, lease-guarded daily transparency report job (#159, #418):
+ *   BUILT (persisted before pin) → PINNED → PUBLISHING → PUBLISHED.
+ * Resumes from stored canonical bytes and never recomputes after BUILT.
+ */
+export async function runReportJob(
+  date = defaultReportDate(new Date()),
+  deps: ReportDeps & RunReportJobOptions = {},
+) {
+  const now = deps.now?.() ?? new Date();
+  assertPeriodClosed(date, now);
+
+  const isDryRun = deps.dryRun ?? config.REPORT_MODE === 'dry-run';
+  const owner = deps.owner ?? `${config.INSTANCE_ID}:${getCycleId() ?? uuidv4()}`;
+  const ttlMs = deps.ttlMs ?? config.REPORT_LEASE_TTL_MS;
+
+  const claim = await claimReportDate(date, owner, ttlMs, { dryRun: isDryRun });
+  if (claim === 'BUSY') {
+    return { status: 'BUSY' as const, date };
+  }
+  if (claim === 'DONE') {
+    const existing = await prisma.transparencyReport.findUnique({ where: { date } });
+    if (existing) return existing;
+  }
+
+  let row = await loadOrBuild(date, owner, ttlMs, isDryRun, deps);
+  if (row.status === 'PUBLISHED' || row.status === 'DRY_RUN') {
+    return row;
+  }
+  if (row.leaseOwner && row.leaseOwner !== owner && row.leaseExpiresAt && row.leaseExpiresAt > now) {
+    return { status: 'BUSY' as const, date };
+  }
+
+  const docName = `oracledesk-report-${date}`;
+
+  if (row.status === 'BUILT') {
+    const doc = JSON.parse(Buffer.from(row.bytes).toString('utf8'));
+    const pinned = await pinJson(doc, docName, { owner: { kind: 'DOCUMENT', id: docName } });
+    row = await prisma.transparencyReport.update({
+      where: { id: row.id },
+      data: {
+        status: 'PINNED',
+        cid: pinned.cid,
+        leaseOwner: owner,
+        leaseExpiresAt: new Date((deps.now?.() ?? new Date()).getTime() + ttlMs),
       },
     });
   }
 
-  const report = await buildReportForDate(date, deps);
-  const published = await pinAndPublishDocument({
-    document: report,
-    name: `oracledesk-report-${date}`,
-    action: 'report',
-    marketId: REPORT_MARKET_ID,
-  }, { dryRun: config.REPORT_MODE === 'dry-run' });
+  if (row.status === 'PINNED') {
+    row = await prisma.transparencyReport.update({
+      where: { id: row.id },
+      data: {
+        status: 'PUBLISHING',
+        leaseOwner: owner,
+        leaseExpiresAt: new Date((deps.now?.() ?? new Date()).getTime() + ttlMs),
+      },
+    });
+  }
 
-  return prisma.transparencyReport.create({
-    data: {
-      date,
-      anchorLedger: report.anchor.ledger,
-      cid: published.cid,
-      hash: published.hash,
-      onChainTraceId: published.onChainTraceId,
-      mode: published.mode,
-      consistency: report.consistency,
-      report: report as unknown as object,
-    },
-  });
+  if (row.status === 'PUBLISHING') {
+    const reader = deps.reader ?? createLiveReportChainReader();
+    const existingTraceId = await findPublishedReportTrace(row.hash, reader).catch(() => null);
+    if (existingTraceId !== null) {
+      row = await prisma.transparencyReport.update({
+        where: { id: row.id },
+        data: {
+          status: 'PUBLISHED',
+          onChainTraceId: existingTraceId,
+          mode: 'live',
+          leaseOwner: null,
+          leaseExpiresAt: null,
+        },
+      });
+      await anchorRefs('DOCUMENT', docName, `trace:${existingTraceId.toString()}`).catch(() => undefined);
+    } else {
+      try {
+        const published = await publishPinnedDocument(
+          {
+            cid: row.cid,
+            hash: row.hash,
+            action: 'report',
+            marketId: REPORT_MARKET_ID,
+          },
+          { dryRun: isDryRun },
+        );
+        if (published.onChainTraceId !== null) {
+          row = await prisma.transparencyReport.update({
+            where: { id: row.id },
+            data: {
+              status: 'PUBLISHED',
+              onChainTraceId: published.onChainTraceId,
+              publishTxHash: published.publishTxHash ?? row.publishTxHash,
+              mode: published.mode,
+              leaseOwner: null,
+              leaseExpiresAt: null,
+            },
+          });
+          await anchorRefs('DOCUMENT', docName, `trace:${published.onChainTraceId.toString()}`).catch(() => undefined);
+        }
+      } catch (err) {
+        if (err instanceof ChainPendingError) {
+          row = await prisma.transparencyReport.update({
+            where: { id: row.id },
+            data: {
+              publishTxHash: err.txHash ?? row.publishTxHash,
+              leaseOwner: owner,
+              leaseExpiresAt: new Date((deps.now?.() ?? new Date()).getTime() + ttlMs),
+            },
+          });
+          return row;
+        }
+        throw err;
+      }
+    }
+
+    if (row.status === 'PUBLISHED') {
+      const traceCount = await countMatchingReportTraces(new Set([row.hash]), reader);
+      if (traceCount > 1) {
+        await raiseOpsAlert({
+          subjectType: 'report_duplicate_trace',
+          subjectKey: date,
+          severity: 'CRITICAL',
+          summary: `Multiple report traces (${traceCount}) found on chain for ${date}`,
+          detail: { date, hash: row.hash, traceCount, onChainTraceId: row.onChainTraceId?.toString() ?? null },
+        });
+      }
+    }
+  }
+
+  return row;
 }
 
 export function reportAgent(): string {

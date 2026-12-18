@@ -168,15 +168,10 @@ test('snapshot retries when the ledger moves and flags best_effort after 3 attem
 });
 
 test('publish uses REPORT_MARKET_ID and action report; dry-run rows are uncommitted (#159)', async () => {
-  const tracePublish = await import('../src/services/trace-publish.service');
   const { REPORT_MARKET_ID, runReportJob } = await import('../src/services/transparency-report.service');
   const { prisma } = await import('../src/lib/prisma');
-  let published: any = null;
-  (tracePublish as any).pinAndPublishDocument = async (params: any) => {
-    published = params;
-    return { cid: 'bafy-report', hash: 'a'.repeat(64), onChainTraceId: null, publishTxHash: null, mode: 'dry-run' };
-  };
   let created: any = null;
+  (prisma as any).$executeRaw = async () => 0;
   (prisma.transparencyReport.findUnique as any) = async () => null;
   (prisma.transparencyReport.create as any) = async ({ data }: any) => {
     created = data;
@@ -184,7 +179,8 @@ test('publish uses REPORT_MARKET_ID and action report; dry-run rows are uncommit
   };
 
   await runReportJob('2026-10-14', {
-    now: () => new Date('2026-10-14T00:00:00.000Z'),
+    now: () => new Date('2026-10-15T00:10:00.000Z'),
+    dryRun: true,
     treasuryContractId: TREASURY_ID,
     latestLedger: async () => 100,
     openMarkets: async () => [],
@@ -212,9 +208,8 @@ test('publish uses REPORT_MARKET_ID and action report; dry-run rows are uncommit
     methodDoc: 'doc',
   });
   assert.equal(REPORT_MARKET_ID, 18446744073709551615n);
-  assert.equal(published.action, 'report');
-  assert.equal(published.marketId, REPORT_MARKET_ID);
   assert.equal(created.mode, 'dry-run');
+  assert.equal(created.status, 'DRY_RUN');
   assert.equal(created.onChainTraceId, null);
 });
 
@@ -227,12 +222,31 @@ test('a crash after pin re-publishes the stored bytes, never recomputing (#159)'
     republished = params;
     return { onChainTraceId: 7n, publishTxHash: 'tx', mode: 'live' };
   };
-  (prisma.transparencyReport.findUnique as any) = async () => ({
-    id: 'report-1', date: '2026-10-14', cid: 'bafy-old', hash: 'b'.repeat(64), onChainTraceId: null, mode: 'dry-run',
-  });
-  (prisma.transparencyReport.update as any) = async ({ data }: any) => ({ id: 'report-1', ...data });
+  const row: any = {
+    id: 'report-1',
+    date: '2026-10-14',
+    status: 'PINNED',
+    cid: 'bafy-old',
+    hash: 'b'.repeat(64),
+    bytes: Buffer.from('{}'),
+    onChainTraceId: null,
+    mode: 'live',
+    leaseOwner: null,
+    leaseExpiresAt: null,
+  };
+  (prisma as any).$executeRaw = async () => 1;
+  (prisma.transparencyReport.findUnique as any) = async () => row;
+  (prisma.transparencyReport.update as any) = async ({ data }: any) => Object.assign(row, data);
 
-  await runReportJob('2026-10-14');
+  await runReportJob('2026-10-14', {
+    owner: 'inst:1',
+    dryRun: false,
+    reader: {
+      marketTraceCount: async () => 0n,
+      marketTraceAt: async () => 0n,
+      getTrace: async () => ({ agent: AGENT_ID, action: 'report' }),
+    } as any,
+  });
   assert.equal(republished.cid, 'bafy-old');
   assert.equal(republished.hash, 'b'.repeat(64));
   assert.equal(republished.marketId, 18446744073709551615n);

@@ -426,7 +426,7 @@ async function writeHarness(opts: {
   (controls as Record<string, unknown>).assertAgentActiveLocked = async () => 1;
   (controls as Record<string, unknown>).recordChainWriteOutcome = async () => undefined;
   (sequence as Record<string, unknown>).withSourceAccount = async (_account: string, fn: (ctx: unknown) => Promise<unknown>) =>
-    fn({ account: { accountId: () => AGENT }, assertHeld: () => undefined, advanceSequence: async () => undefined, resync: async () => undefined });
+    fn({ account: { accountId: () => AGENT }, assertHeld: () => undefined, advanceSequence: async () => undefined, reserveAllocated: async () => undefined, resync: async () => undefined });
   (sequence as Record<string, unknown>).rebuildWithSequence = (built: unknown) => built;
   (channels as Record<string, unknown>).getChannelPool = () => ({ size: 0 });
   (clients as Record<string, unknown>).agentSigner = () => ({ publicKey: AGENT });

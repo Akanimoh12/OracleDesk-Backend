@@ -148,18 +148,37 @@ treasury's `RiskConfig.agent` are counted in `traces.total` and
 `publish_trace` requires a `market_id`. Reports use
 `REPORT_MARKET_ID = 18446744073709551615` (`u64::MAX`) and action `"report"`.
 
-## Publishing and idempotency
+## Publishing, stages, and idempotency (#418)
 
 `REPORTS_ENABLED=true` schedules `REPORT_CRON` (default `10 0 * * *`,
-`Etc/UTC`). The job:
+`Etc/UTC`). At `00:10 UTC`, the cron passes `defaultReportDate(now)` — the
+**previous closed UTC day** (`now - 1 day`). Open periods (`now <= endOfDay`)
+are rejected with `REPORT_PERIOD_OPEN`. The anchor snapshot is taken after the
+period ends, while `period_flows` covers exactly `[00:00:00.000Z, 23:59:59.999Z]`
+of the closed day.
 
-1. builds the document for the UTC day;
-2. canonicalises and pins it (`pinJson`);
-3. publishes `trace_hash`/`ipfs_cid` via `publish_trace` (respecting
-   `CHAIN_EXECUTION_MODE`; `REPORT_MODE=dry-run` is also supported);
-4. inserts or updates `transparency_reports`.
+A per-date lease (`claimReportDate`, `REPORT_LEASE_TTL_MS`, default `900000` ms)
+ensures at most one runner processes a date at a time; concurrent instances
+return `BUSY` and record `SKIPPED_LOCK_HELD` in cron history.
 
-If a row exists without `onChainTraceId`, the job re-publishes the **stored bytes** — it never recomputes.
+The job persists a row before pinning and advances through explicit stages:
+
+1. **Build (`BUILT`)**: builds the document, canonicalises it with `prepareDocument`
+   (computing `cid`, `hash`, and exact `bytes`), and persists the row (or
+   `DRY_RUN` in dry-run mode, which never pins or publishes).
+2. **Pin (`PINNED`)**: pins the stored `bytes` via `pinJson`.
+3. **Publish (`PUBLISHING` → `PUBLISHED`)**: checks `findPublishedReportTrace(hash)`
+   on `REPORT_MARKET_ID` first so an already-landed trace is adopted without a
+   duplicate `publish_trace`; otherwise calls `publishPinnedDocument`. On
+   `ChainPendingError`, `publishTxHash` is recorded and status remains `PUBLISHING`
+   for the next run to resolve.
+
+Resumption never recomputes `buildReportForDate` for an existing live row — it
+always continues from the stored `status` and `bytes`. `previousReport` links
+only `PUBLISHED` rows. If more than one trace on `REPORT_MARKET_ID` matches
+the date's report hash after publishing, `REPORT_DUPLICATE_TRACE` is raised via
+`ops-alerts`. Switching `REPORT_MODE` from `dry-run` to `live` rebuilds a
+`DRY_RUN` row into `BUILT` since it was never pinned.
 
 ## Verification
 

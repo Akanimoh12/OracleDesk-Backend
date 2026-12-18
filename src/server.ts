@@ -124,9 +124,9 @@ async function bootstrap(): Promise<void> {
   // Initialise the cached agent sequence before any live write can race (#36).
   if (rolePlan.startSequenceSync && config.CHAIN_EXECUTION_MODE === 'live' && config.AGENT_SECRET_KEY) {
     try {
-      const { syncSequence } = await import('./services/stellar/sequence');
+      const { initSequenceIfAbsent } = await import('./services/stellar/sequence');
       const agent = Keypair.fromSecret(config.AGENT_SECRET_KEY).publicKey();
-      const sequence = await syncSequence(agent);
+      const sequence = await initSequenceIfAbsent(agent);
       logger.info({ agent, sequence: sequence.toString() }, 'Agent sequence cache initialised');
     } catch (err) {
       logger.warn({ err: err instanceof Error ? err.message : err }, 'Could not initialise the agent sequence cache; live writes will resync on first use');

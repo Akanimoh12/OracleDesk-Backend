@@ -350,6 +350,38 @@ model MarketGenerationJob {
 }
 
 /// Individual trade executed by the Trader Agent
+enum TradeOrigin {
+  BACKEND
+  EXTERNAL_RUNTIME
+}
+
+enum ExternalFillStatus {
+  BACKEND
+  ATTRIBUTED
+  ORPHAN_MARKET
+}
+
+model ExternalTreasuryFill {
+  chainEventId      String             @id
+  txHash            String
+  onChainMarketId   BigInt
+  outcome           TradeDirection
+  isBuy             Boolean
+  collateralRaw     Decimal            @db.Decimal(39, 0)
+  sharesRaw         Decimal            @db.Decimal(39, 0)
+  feeRaw            Decimal            @db.Decimal(39, 0)
+  overflowSharesRaw Decimal?           @db.Decimal(39, 0)
+  agent             String?
+  status            ExternalFillStatus
+  positionId        String?
+  ledger            Int
+  createdAt         DateTime           @default(now()) @db.Timestamptz(3)
+
+  @@index([status])
+  @@index([txHash])
+  @@map("external_treasury_fills")
+}
+
 model Trade {
   id           String         @id @default(uuid())
   marketId     String
@@ -368,6 +400,7 @@ model Trade {
   builderFee   Float          @default(0)
   errorMessage String?
   executedAt   DateTime?
+  origin       TradeOrigin    @default(BACKEND)
   createdAt    DateTime       @default(now())
   updatedAt    DateTime       @updatedAt
 
@@ -419,6 +452,7 @@ model Position {
   entryTraceId  String?
   closedAt     DateTime?
   closeReason  String?
+  origin       TradeOrigin    @default(BACKEND)
   createdAt    DateTime       @default(now())
   updatedAt    DateTime       @updatedAt
 
@@ -1171,9 +1205,9 @@ model AdminOperation {
 
 /// On-chain transparency reports published by the daily job (#159).
 model TransparencyReport {
-  id             String   @id @default(uuid())
+  id             String    @id @default(uuid())
   /// UTC day, YYYY-MM-DD.
-  date           String   @unique
+  date           String    @unique
   anchorLedger   Int
   cid            String
   hash           String
@@ -1182,9 +1216,20 @@ model TransparencyReport {
   /// exact | best_effort
   consistency    String
   report         Json
-  createdAt      DateTime @default(now())
+  /// BUILT | PINNED | PUBLISHING | PUBLISHED | DRY_RUN
+  status         String    @default("BUILT")
+  /// Canonical document bytes; the resume path never recomputes.
+  bytes          Bytes
+  publishTxHash  String?
+  leaseOwner     String?
+  leaseExpiresAt DateTime? @db.Timestamptz(3)
+  periodStart    DateTime  @db.Timestamptz(3)
+  periodEnd      DateTime  @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(3)
 
   @@index([anchorLedger])
+  @@index([status])
   @@map("transparency_reports")
 }
 

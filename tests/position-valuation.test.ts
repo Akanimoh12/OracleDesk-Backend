@@ -103,16 +103,32 @@ test('latestReserves prefers a fresh indexed Trade event and falls back to rpc',
 function stubPrisma(prisma: any, positions: any[]) {
   const updates: any[] = [];
   prisma.position.findMany = async () => positions;
-  prisma.position.update = async (args: any) => { updates.push(args); return args; };
+  prisma.position.findUnique = async ({ where }: any) => positions.find((p) => p.id === where.id) ?? null;
+  prisma.position.updateMany = async (args: any) => {
+    updates.push(args);
+    const p = positions.find((x) => x.id === args.where.id);
+    if (
+      !p ||
+      p.status !== args.where.status ||
+      p.sharesRaw !== args.where.sharesRaw ||
+      p.costBasisRaw !== args.where.costBasisRaw ||
+      p.realisedPnlRaw !== args.where.realisedPnlRaw ||
+      args.where.market?.status?.notIn?.includes(p.market?.status)
+    ) {
+      return { count: 0 };
+    }
+    Object.assign(p, args.data);
+    return { count: 1 };
+  };
   return updates;
 }
 
-const openPosition = (id: string, onChainMarketId: bigint, direction: 'YES' | 'NO', shares: string, cost: string, extra: any = {}) => ({
-  id, direction, sharesRaw: shares, costBasisRaw: cost, realisedPnlRaw: '0',
+const openPosition = (id: string, onChainMarketId: bigint, direction: 'YES' | 'NO', shares: string, cost: string | null, extra: any = {}) => ({
+  id, status: 'OPEN', direction, sharesRaw: shares, costBasisRaw: cost, realisedPnlRaw: '0',
   market: { id: `m${onChainMarketId}`, onChainMarketId, status: 'ACTIVE' }, ...extra,
 });
 
-test('markOpenPositions fetches reserves once per market and derives display floats', async () => {
+test('markOpenPositions fetches reserves once per market and uses guarded updateMany (#422)', async () => {
   const { prisma } = await import('../src/lib/prisma');
   const { markOpenPositions, clearFeeCacheForTest } = await import('../src/services/valuation.service');
   clearFeeCacheForTest();
@@ -128,13 +144,129 @@ test('markOpenPositions fetches reserves once per market and derives display flo
     indexerFresh: () => false,
   });
   assert.equal(out.marked, 3);
+  assert.equal(out.conflicts, 0);
+  assert.equal(out.skippedClosed, 0);
   assert.deepEqual(reads.sort(), [1n, 2n]);
-  const a = updates.find((u) => u.where.id === 'a').data;
+  const uA = updates.find((u) => u.where.id === 'a');
+  assert.equal(uA.where.status, 'OPEN');
+  assert.equal(uA.where.sharesRaw, '100000000');
+  assert.equal(uA.where.costBasisRaw, '60000000');
+  assert.equal(uA.where.realisedPnlRaw, '0');
+  assert.deepEqual(uA.where.market, { status: { notIn: ['RESOLVED', 'CANCELLED'] } });
+  const a = uA.data;
   assert.equal(a.markPriceBps, 5000);
   assert.equal(a.markValueRaw, '50000000');
   assert.equal(a.valuationSource, 'rpc');
   assert.equal(a.currentPrice, 0.5);
   assert.equal(a.unrealisedPnlRaw, (BigInt(a.liquidationValueRaw) - 60_000_000n).toString());
+});
+
+test('markOpenPositions skips a position closed by finality between read and write (#422)', async () => {
+  const { prisma } = await import('../src/lib/prisma');
+  const { markOpenPositions, clearFeeCacheForTest } = await import('../src/services/valuation.service');
+  clearFeeCacheForTest();
+  const rows = [openPosition('p1', 1n, 'YES', '100000000', '60000000')];
+  stubPrisma(prisma, rows);
+  const out = await markOpenPositions({
+    newestTradeEvent: async () => null,
+    getMarket: async () => {
+      // Simulate finality closing the position while RPC is in flight.
+      rows[0].status = 'CLOSED';
+      rows[0].market.status = 'RESOLVED';
+      return { reserve_yes: 1_000_000_000n, reserve_no: 1_000_000_000n, fee_bps: 100 };
+    },
+    indexerFresh: () => false,
+  });
+  assert.equal(out.marked, 0);
+  assert.equal(out.conflicts, 1);
+  assert.equal(out.skippedClosed, 1);
+});
+
+test('markOpenPositions retries once on partial exit and recomputes from fresh shares (#422)', async () => {
+  const { prisma } = await import('../src/lib/prisma');
+  const { markOpenPositions, clearFeeCacheForTest } = await import('../src/services/valuation.service');
+  clearFeeCacheForTest();
+  const rows = [openPosition('p1', 1n, 'YES', '100000000', '60000000')];
+  const updates: any[] = [];
+  prisma.position.findMany = async () => [{ ...rows[0] }] as any;
+  prisma.position.findUnique = async () => ({ ...rows[0] }) as any;
+  let calls = 0;
+  (prisma.position.updateMany as any) = async (args: any) => {
+    updates.push(args);
+    calls++;
+    if (calls === 1) {
+      // Partial exit landed before the first write.
+      rows[0].sharesRaw = '50000000';
+      rows[0].costBasisRaw = '30000000';
+      return { count: 0 };
+    }
+    return { count: 1 };
+  };
+  const out = await markOpenPositions({
+    newestTradeEvent: async () => null,
+    getMarket: async () => ({ reserve_yes: 1_000_000_000n, reserve_no: 1_000_000_000n, fee_bps: 100 }),
+    indexerFresh: () => false,
+  });
+  assert.equal(out.marked, 1);
+  assert.equal(out.conflicts, 1);
+  assert.equal(updates.length, 2);
+  assert.equal(updates[1].where.sharesRaw, '50000000');
+  assert.equal(updates[1].data.markValueRaw, '25000000');
+});
+
+test('markOpenPositions skips on two consecutive conflicts without throwing (#422)', async () => {
+  const { prisma } = await import('../src/lib/prisma');
+  const { markOpenPositions, clearFeeCacheForTest } = await import('../src/services/valuation.service');
+  clearFeeCacheForTest();
+  const rows = [openPosition('p1', 1n, 'YES', '100000000', '60000000')];
+  prisma.position.findMany = async () => rows as any;
+  prisma.position.findUnique = async () => rows[0] as any;
+  (prisma.position.updateMany as any) = async () => ({ count: 0 });
+  const out = await markOpenPositions({
+    newestTradeEvent: async () => null,
+    getMarket: async () => ({ reserve_yes: 1_000_000_000n, reserve_no: 1_000_000_000n, fee_bps: 100 }),
+    indexerFresh: () => false,
+  });
+  assert.equal(out.marked, 0);
+  assert.equal(out.conflicts, 2);
+  assert.equal(out.skippedClosed, 1);
+});
+
+test('markOpenPositions re-reads reserves when a newer indexed Trade appears during slow RPC (#422)', async () => {
+  const { prisma } = await import('../src/lib/prisma');
+  const { markOpenPositions, clearFeeCacheForTest } = await import('../src/services/valuation.service');
+  clearFeeCacheForTest();
+  const updates = stubPrisma(prisma, [openPosition('p1', 1n, 'YES', '100000000', '60000000')]);
+  let tradeAppeared = false;
+  let fresh = false;
+  const out = await markOpenPositions({
+    newestTradeEvent: async () =>
+      tradeAppeared ? { ledger: 500, params: { reserve_yes: '1000000000', reserve_no: '3000000000' } } : null,
+    getMarket: async () => {
+      tradeAppeared = true;
+      fresh = true;
+      return { reserve_yes: 1_000_000_000n, reserve_no: 1_000_000_000n, fee_bps: 100 };
+    },
+    indexerFresh: () => fresh,
+    getLatestLedger: async () => ({ sequence: 400 }),
+  });
+  assert.equal(out.marked, 1);
+  assert.equal(updates[0].data.valuationSource, 'indexed');
+  assert.equal(updates[0].data.markPriceBps, 7500);
+});
+
+test('markOpenPositions matches legacy rows with costBasisRaw: null (#422)', async () => {
+  const { prisma } = await import('../src/lib/prisma');
+  const { markOpenPositions, clearFeeCacheForTest } = await import('../src/services/valuation.service');
+  clearFeeCacheForTest();
+  const updates = stubPrisma(prisma, [openPosition('legacy', 1n, 'YES', '100000000', null)]);
+  const out = await markOpenPositions({
+    newestTradeEvent: async () => null,
+    getMarket: async () => ({ reserve_yes: 1_000_000_000n, reserve_no: 1_000_000_000n, fee_bps: 100 }),
+    indexerFresh: () => false,
+  });
+  assert.equal(out.marked, 1);
+  assert.equal(updates[0].where.costBasisRaw, null);
 });
 
 test('stop-loss fires on a 15% liquidation loss, not on the mid price', async () => {

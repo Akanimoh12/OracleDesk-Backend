@@ -30,6 +30,8 @@ import { getPositionWithLedger } from '../chain.service';
 import { getTransactionReader } from '../stellar/tx-inspect';
 import { DOMAIN_KINDS, prismaOutboxStore, type ChainTransactionRow } from '../stellar/outbox';
 import { sinksFromConfig, type Alert, type AlertSink } from '../alerts.service';
+import { decimalToBigint } from '../../lib/amounts';
+import { finalityMark, type FinalOutcome } from '../market-finality';
 import {
   INVARIANTS,
   IN_FLIGHT_STATUSES,
@@ -39,6 +41,7 @@ import {
   type AuditContext,
   type AuditSnapshot,
   type Candidate,
+  type ClosedPositionStaleMarkRow,
   type Finding,
   type FindingAction,
   type Invariant,
@@ -361,7 +364,7 @@ export function prismaSnapshot(tx: Tx): AuditSnapshot {
       const trades = await tx.$queryRaw<RawTrade[]>`
         SELECT t.id, t."marketId", t.direction::text AS direction, t.status::text AS status, t."txHash", t."innerTxHash", t."createdAt", t."updatedAt"
         FROM trades t
-        WHERE t.status = 'EXECUTED' AND t."txHash" IS NOT NULL
+        WHERE t.status = 'EXECUTED' AND t.origin = 'BACKEND' AND t."txHash" IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM chain_transactions c WHERE c.kind = 'trade.buy' AND c."refId" = t.id AND c.status = 'SUCCESS')`;
       return withTradeOutbox(tx, trades);
     },
@@ -376,7 +379,7 @@ export function prismaSnapshot(tx: Tx): AuditSnapshot {
       const trades = await tx.$queryRaw<RawTrade[]>`
         SELECT t.id, t."marketId", t.direction::text AS direction, t.status::text AS status, t."txHash", t."innerTxHash", t."createdAt", t."updatedAt"
         FROM trades t
-        WHERE t.status = 'EXECUTED' AND NOT EXISTS (SELECT 1 FROM positions p WHERE p."tradeId" = t.id)`;
+        WHERE t.status = 'EXECUTED' AND t.origin = 'BACKEND' AND NOT EXISTS (SELECT 1 FROM positions p WHERE p."tradeId" = t.id)`;
       return withTradeOutbox(tx, trades);
     },
     async unhandledTerminalOutbox(updatedBefore) {
@@ -417,8 +420,35 @@ export function prismaSnapshot(tx: Tx): AuditSnapshot {
         FROM positions p
         JOIN markets m ON m.id = p."marketId"
         JOIN trades t ON t.id = p."tradeId"
-        WHERE m."onChainMarketId" IS NOT NULL`;
+        WHERE m."onChainMarketId" IS NOT NULL
+        UNION ALL
+        SELECT ('ext-side:' || f."onChainMarketId"::text || ':' || f.outcome::text) AS id,
+               COALESCE(m.id, f."onChainMarketId"::text) AS "marketId",
+               f."onChainMarketId",
+               f.outcome::text AS direction,
+               'OPEN' AS status,
+               NULL AS "closeReason",
+               '0' AS "sharesRaw",
+               '' AS "tradeId",
+               MIN(f."createdAt") AS "updatedAt",
+               MIN(f."createdAt") AS "tradeUpdatedAt",
+               '[]'::json AS exits
+        FROM external_treasury_fills f
+        LEFT JOIN markets m ON m."onChainMarketId" = f."onChainMarketId"
+        WHERE NOT EXISTS (
+          SELECT 1 FROM positions p2
+          JOIN markets m2 ON m2.id = p2."marketId"
+          WHERE m2."onChainMarketId" = f."onChainMarketId" AND p2.direction = f.outcome
+        )
+        GROUP BY f."onChainMarketId", f.outcome, m.id`;
       return rows.map((r) => ({ ...r, exits: r.exits.map((e) => ({ id: e.id, status: e.status, createdAt: epochMs(e.createdAtMs) })) }));
+    },
+    async orphanMarketFillSides() {
+      const rows = await tx.$queryRaw<Array<{ onChainMarketId: bigint; outcome: string }>>`
+        SELECT DISTINCT "onChainMarketId", outcome::text AS outcome
+        FROM external_treasury_fills
+        WHERE status = 'ORPHAN_MARKET'`;
+      return new Set(rows.map((r) => `${r.onChainMarketId}:${r.outcome}`));
     },
     async confirmedBuyTracesWithoutTrade() {
       const rows = await tx.$queryRaw<Array<{
@@ -436,6 +466,25 @@ export function prismaSnapshot(tx: Tx): AuditSnapshot {
             WHERE t2."marketId" = rt."marketId" AND t2.status = 'EXECUTED' AND t2."createdAt" <= tp."createdAt"
               AND t2.direction::text = CASE tp.action WHEN 'buy_yes' THEN 'YES' ELSE 'NO' END)`;
       return rows.map((r) => ({ ...r, trades: r.trades.map((t) => ({ id: t.id, direction: t.direction, createdAt: epochMs(t.createdAtMs) })) }));
+    },
+    async closedPositionsWithStaleMark() {
+      return tx.$queryRaw<ClosedPositionStaleMarkRow[]>`
+        SELECT id, "marketId", direction::text AS direction, status::text AS status, "closeReason",
+               "unrealisedPnlRaw"::text AS "unrealisedPnlRaw", "markPriceBps",
+               "realisedPnlRaw"::text AS "realisedPnlRaw", "updatedAt"
+        FROM positions
+        WHERE status IN ('CLOSED', 'STOP_LOSS')
+          AND "closeReason" IN ('YES_RESOLVED', 'NO_RESOLVED', 'VOIDED')
+          AND (
+            COALESCE("unrealisedPnlRaw", 0) <> 0
+            OR "markPriceBps" IS DISTINCT FROM (
+              CASE "closeReason"
+                WHEN 'VOIDED' THEN 5000
+                WHEN 'YES_RESOLVED' THEN CASE WHEN direction = 'YES' THEN 10000 ELSE 0 END
+                ELSE CASE WHEN direction = 'NO' THEN 10000 ELSE 0 END
+              END
+            )
+          )`;
     },
     async inFlightRefIds(refIds) {
       const rows = await tx.$queryRaw<Array<{ refId: string }>>`
@@ -490,6 +539,24 @@ export function defaultRepairDeps(graceMs = config.MONEY_AUDIT_GRACE_MS): Repair
         select: { refId: true },
       });
       return new Set(rows.map((r) => r.refId).filter((r): r is string => r !== null));
+    },
+    repairClosedPositionMark: async (id) => {
+      const pos = await prisma.position.findUnique({
+        where: { id },
+        select: { id: true, status: true, direction: true, closeReason: true, realisedPnlRaw: true },
+      });
+      if (!pos || (pos.status !== 'CLOSED' && pos.status !== 'STOP_LOSS')) return false;
+      if (pos.closeReason !== 'YES_RESOLVED' && pos.closeReason !== 'NO_RESOLVED' && pos.closeReason !== 'VOIDED') {
+        return false;
+      }
+      const outcome: FinalOutcome =
+        pos.closeReason === 'VOIDED' ? null : pos.closeReason === 'YES_RESOLVED' ? 'Yes' : 'No';
+      const mark = finalityMark(pos.direction, outcome, decimalToBigint(pos.realisedPnlRaw));
+      const res = await prisma.position.updateMany({
+        where: { id: pos.id, status: pos.status, closeReason: pos.closeReason },
+        data: mark,
+      });
+      return res.count === 1;
     },
   };
 }
