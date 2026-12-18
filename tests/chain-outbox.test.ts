@@ -568,3 +568,256 @@ test('parseReturnValue decodes with the binding spec and unwraps contract Result
   assert.equal(parseReturnValue({ contract: null, method: null }, null), null);
   assert.equal(parseReturnValue({ contract: 'nope', method: 'x' }, nativeToScVal(1n, { type: 'i128' })), null);
 });
+
+// ─── Fee settlement & receipts (#503) ────────────────────────────────────────
+
+function txResultXdr(feeCharged: bigint, success: boolean): string {
+  const res = success
+    ? xdr.TransactionResultResult.txSuccess([])
+    : xdr.TransactionResultResult.txFailed([]);
+  return new xdr.TransactionResult({
+    feeCharged: xdr.Int64.fromString(feeCharged.toString()),
+    result: res,
+    ext: new xdr.TransactionResultExt(0),
+  }).toXDR('base64');
+}
+
+function feeBumpFailedResultXdr(outerCharged: bigint, innerCharged: bigint, innerHashHex: string): string {
+  const innerRes = new xdr.InnerTransactionResultPair({
+    transactionHash: Buffer.from(innerHashHex, 'hex'),
+    result: new xdr.InnerTransactionResult({
+      feeCharged: xdr.Int64.fromString(innerCharged.toString()),
+      result: xdr.InnerTransactionResultResult.txFailed([]),
+      ext: new xdr.TransactionResultExt(0),
+    }),
+  });
+  return new xdr.TransactionResult({
+    feeCharged: xdr.Int64.fromString(outerCharged.toString()),
+    result: xdr.TransactionResultResult.txFeeBumpInnerFailed(innerRes),
+    ext: new xdr.TransactionResultExt(0),
+  }).toXDR('base64');
+}
+
+function signedInnerEnvelope(kp: Keypair, feeStroops = '50000') {
+  const { Account, Operation } = require('@stellar/stellar-sdk');
+  const { config } = require('../src/config');
+  const tx = new TransactionBuilder(new Account(kp.publicKey(), '1'), {
+    fee: feeStroops,
+    networkPassphrase: config.STELLAR_NETWORK_PASSPHRASE,
+  })
+    .addOperation(Operation.bumpSequence({ bumpTo: '2' }))
+    .setTimeout(30)
+    .build();
+  tx.sign(kp);
+  return tx;
+}
+
+async function withFeeStubs(
+  fn: (obs: {
+    spendUpdates: Array<{ where: any; data: any }>;
+    feeReceipts: Map<string, any>;
+  }) => Promise<void>,
+) {
+  const { prisma } = await import('../src/lib/prisma');
+  const { config } = await import('../src/config');
+  const spendUpdates: Array<{ where: any; data: any }> = [];
+  const feeReceipts = new Map<string, any>();
+  const origEnforce = config.FEE_SPEND_ENFORCE;
+  const origSpend = (prisma as any).feeSpendEntry;
+  const origFee = (prisma as any).chainFee;
+  (config as Record<string, unknown>).FEE_SPEND_ENFORCE = true;
+  (prisma as any).feeSpendEntry = {
+    updateMany: async (args: { where: any; data: any }) => {
+      spendUpdates.push(args);
+      return { count: 1 };
+    },
+  };
+  (prisma as any).chainFee = {
+    findUnique: async ({ where }: { where: { txHash: string } }) => feeReceipts.get(where.txHash) ?? null,
+    upsert: async ({ where, create, update }: { where: { txHash: string }; create: any; update: any }) => {
+      const existing = feeReceipts.get(where.txHash);
+      const next = existing ? { ...existing, ...update } : { ...create };
+      feeReceipts.set(where.txHash, next);
+      return next;
+    },
+  };
+  try {
+    await fn({ spendUpdates, feeReceipts });
+  } finally {
+    (config as Record<string, unknown>).FEE_SPEND_ENFORCE = origEnforce;
+    (prisma as any).feeSpendEntry = origSpend;
+    (prisma as any).chainFee = origFee;
+  }
+}
+
+test('landed SUCCESS and FAILED settle at resultXdr.feeCharged() and write chain_fees receipts (#503)', async () => {
+  const outbox = await load();
+  const { config } = await import('../src/config');
+  const kp = Keypair.random();
+  const tx = signedInnerEnvelope(kp, '100000');
+  const hash = tx.hash().toString('hex');
+  const envXdr = tx.toEnvelope().toXDR('base64');
+
+  await withFeeStubs(async ({ spendUpdates, feeReceipts }) => {
+    // 1. Landed SUCCESS settles at 42_000n, not innerFee 100_000n.
+    const store1 = memoryStore();
+    const row1 = store1.seed({
+      kind: 'trade.buy',
+      opClass: 'trade',
+      status: 'SUBMITTED',
+      hash,
+      envelopeXdr: envXdr,
+      innerFee: '100000',
+      resourceFee: '20000',
+      maxTime: BigInt(NOW_SECS + 600),
+      submitLedger: 95,
+    });
+    await outbox.recoverRow(row1, {
+      store: store1,
+      server: {
+        getTransaction: async () => ({
+          status: 'SUCCESS',
+          ledger: 101,
+          resultXdr: txResultXdr(42_000n, true),
+        }) as any,
+      } as any,
+      now: () => NOW_SECS,
+    });
+    assert.equal(spendUpdates.length, 1);
+    assert.equal(spendUpdates[0].data.status, 'SETTLED');
+    assert.equal(spendUpdates[0].data.settledAmount, 42_000n);
+    assert.equal(feeReceipts.get(hash)?.source, 'RECEIPT');
+    assert.equal(feeReceipts.get(hash)?.success, true);
+
+    // 2. Landed FAILED settles at 31_500n (never calls releaseSpend) and records success=false receipt.
+    spendUpdates.length = 0;
+    feeReceipts.clear();
+    outbox.resetFeeMetricsForTest();
+    const store2 = memoryStore();
+    const row2 = store2.seed({
+      kind: 'trade.buy',
+      opClass: 'trade',
+      status: 'SUBMITTED',
+      hash,
+      envelopeXdr: envXdr,
+      innerFee: '100000',
+      resourceFee: '20000',
+      maxTime: BigInt(NOW_SECS + 600),
+      submitLedger: 95,
+    });
+    await outbox.recoverRow(row2, {
+      store: store2,
+      server: {
+        getTransaction: async () => ({
+          status: 'FAILED',
+          ledger: 102,
+          resultXdr: txResultXdr(31_500n, false),
+        }) as any,
+      } as any,
+      now: () => NOW_SECS,
+    });
+    assert.equal(spendUpdates.length, 1);
+    assert.equal(spendUpdates[0].data.status, 'SETTLED');
+    assert.equal(spendUpdates[0].data.settledAmount, 31_500n);
+    assert.equal(feeReceipts.get(hash)?.success, false);
+    assert.equal(outbox.feeMetrics.failedFeeChargedStroops, 31_500n);
+
+    // 3. Fee-bumped FAILED settles the landed bump reservation and releases the inner reservation.
+    spendUpdates.length = 0;
+    feeReceipts.clear();
+    const payer = Keypair.random();
+    const bump = TransactionBuilder.buildFeeBumpTransaction(
+      payer.publicKey(),
+      '200000',
+      tx,
+      config.STELLAR_NETWORK_PASSPHRASE,
+    );
+    bump.sign(payer);
+    const bumpHash = bump.hash().toString('hex');
+    const bumpResId = `${row2.id}:bump:1`;
+    const store3 = memoryStore();
+    const row3 = store3.seed({
+      kind: 'trade.buy',
+      opClass: 'trade',
+      status: 'SUBMITTED',
+      hash,
+      envelopeXdr: envXdr,
+      innerFee: '100000',
+      resourceFee: '20000',
+      feeBumpHashes: [bumpHash],
+      feeBumpEnvelopes: [{ hash: bumpHash, fee: '200000', xdr: bump.toEnvelope().toXDR('base64'), reservationId: bumpResId }],
+      maxTime: BigInt(NOW_SECS + 600),
+      submitLedger: 95,
+    });
+    await outbox.recoverRow(row3, {
+      store: store3,
+      server: {
+        getTransaction: async (h: string) => (h === bumpHash
+          ? { status: 'FAILED', ledger: 103, resultXdr: feeBumpFailedResultXdr(88_000n, 15_000n, hash) }
+          : { status: 'NOT_FOUND' }) as any,
+      } as any,
+      now: () => NOW_SECS,
+    });
+    const settledBump = spendUpdates.find((u) => u.where.reservationId === bumpResId);
+    const releasedInner = spendUpdates.find((u) => u.where.reservationId === row3.id);
+    assert.equal(settledBump?.data.status, 'SETTLED');
+    assert.equal(settledBump?.data.settledAmount, 88_000n);
+    assert.equal(releasedInner?.data.status, 'RELEASED');
+
+    // 4. FAILED without resultXdr settles at estimate and records ESTIMATE receipt.
+    spendUpdates.length = 0;
+    feeReceipts.clear();
+    const store4 = memoryStore();
+    const row4 = store4.seed({
+      kind: 'trade.buy',
+      opClass: 'trade',
+      status: 'SUBMITTED',
+      hash,
+      envelopeXdr: envXdr,
+      innerFee: '100000',
+      resourceFee: '20000',
+      maxTime: BigInt(NOW_SECS + 600),
+      submitLedger: 95,
+    });
+    await outbox.recoverRow(row4, {
+      store: store4,
+      server: { getTransaction: async () => ({ status: 'FAILED', ledger: 104 }) as any } as any,
+      now: () => NOW_SECS,
+    });
+    assert.equal(spendUpdates[0].data.status, 'SETTLED');
+    assert.equal(spendUpdates[0].data.settledAmount, 120_000n);
+    assert.equal(feeReceipts.get(hash)?.source, 'ESTIMATE');
+
+    // 5. Running recovery twice on the same landed row settles once.
+    spendUpdates.length = 0;
+    await outbox.recoverRow(store4.rows.get(row4.id)!, {
+      store: store4,
+      server: { getTransaction: async () => ({ status: 'FAILED', ledger: 104 }) as any } as any,
+      now: () => NOW_SECS,
+    });
+    assert.equal(spendUpdates.length, 0);
+
+    // 6. With FEE_SPEND_ENFORCE=false, receipts are still recorded and no spend entries change.
+    (config as Record<string, unknown>).FEE_SPEND_ENFORCE = false;
+    feeReceipts.clear();
+    const store5 = memoryStore();
+    const row5 = store5.seed({
+      kind: 'trade.buy',
+      opClass: 'trade',
+      status: 'SUBMITTED',
+      hash,
+      envelopeXdr: envXdr,
+      innerFee: '100000',
+      resourceFee: '20000',
+      maxTime: BigInt(NOW_SECS + 600),
+      submitLedger: 95,
+    });
+    await outbox.recoverRow(row5, {
+      store: store5,
+      server: { getTransaction: async () => ({ status: 'FAILED', ledger: 105, resultXdr: txResultXdr(25_000n, false) }) as any } as any,
+      now: () => NOW_SECS,
+    });
+    assert.equal(spendUpdates.length, 0);
+    assert.equal(feeReceipts.get(hash)?.source, 'RECEIPT');
+  });
+});

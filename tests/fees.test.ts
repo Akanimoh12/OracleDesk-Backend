@@ -245,3 +245,29 @@ test('fees: admin fees route requires admin authorization', async () => {
   const { default: adminRoutes } = await import('../src/routes/admin.routes');
   assert.ok(adminRoutes);
 });
+
+test('fees: failed-spend share above FEE_FAILED_SPEND_ALERT_RATIO raises FEE_FAILED_SPEND_HIGH (#503)', async () => {
+  const oracle = new FeeOracle('Test SDF Network', 'http://127.0.0.1:8000', 1000, 5000);
+  const sent: Array<{ key: string; payload: any }> = [];
+  const fakePrisma = {
+    chainFee: {
+      findMany: async ({ where }: { where: any }) => {
+        if (where.opClass === 'trade' && where.success === false) {
+          return [{ feeCharged: 20_000_000n }];
+        }
+        return [];
+      },
+    },
+  };
+  const fakeAlerts = {
+    send: async (key: string, payload: any) => {
+      sent.push({ key, payload });
+    },
+  };
+  await oracle.refreshObservedMetrics({
+    prisma: fakePrisma as never,
+    alerts: fakeAlerts as never,
+    now: new Date('2026-12-18T12:00:00Z'),
+  });
+  assert.ok(sent.some((a) => a.key.startsWith('FEE_FAILED_SPEND_HIGH:trade:')));
+});
