@@ -30,6 +30,8 @@ import { getPositionWithLedger } from '../chain.service';
 import { getTransactionReader } from '../stellar/tx-inspect';
 import { DOMAIN_KINDS, prismaOutboxStore, type ChainTransactionRow } from '../stellar/outbox';
 import { sinksFromConfig, type Alert, type AlertSink } from '../alerts.service';
+import { decimalToBigint } from '../../lib/amounts';
+import { finalityMark, type FinalOutcome } from '../market-finality';
 import {
   INVARIANTS,
   IN_FLIGHT_STATUSES,
@@ -39,6 +41,7 @@ import {
   type AuditContext,
   type AuditSnapshot,
   type Candidate,
+  type ClosedPositionStaleMarkRow,
   type Finding,
   type FindingAction,
   type Invariant,
@@ -437,6 +440,25 @@ export function prismaSnapshot(tx: Tx): AuditSnapshot {
               AND t2.direction::text = CASE tp.action WHEN 'buy_yes' THEN 'YES' ELSE 'NO' END)`;
       return rows.map((r) => ({ ...r, trades: r.trades.map((t) => ({ id: t.id, direction: t.direction, createdAt: epochMs(t.createdAtMs) })) }));
     },
+    async closedPositionsWithStaleMark() {
+      return tx.$queryRaw<ClosedPositionStaleMarkRow[]>`
+        SELECT id, "marketId", direction::text AS direction, status::text AS status, "closeReason",
+               "unrealisedPnlRaw"::text AS "unrealisedPnlRaw", "markPriceBps",
+               "realisedPnlRaw"::text AS "realisedPnlRaw", "updatedAt"
+        FROM positions
+        WHERE status IN ('CLOSED', 'STOP_LOSS')
+          AND "closeReason" IN ('YES_RESOLVED', 'NO_RESOLVED', 'VOIDED')
+          AND (
+            COALESCE("unrealisedPnlRaw", 0) <> 0
+            OR "markPriceBps" IS DISTINCT FROM (
+              CASE "closeReason"
+                WHEN 'VOIDED' THEN 5000
+                WHEN 'YES_RESOLVED' THEN CASE WHEN direction = 'YES' THEN 10000 ELSE 0 END
+                ELSE CASE WHEN direction = 'NO' THEN 10000 ELSE 0 END
+              END
+            )
+          )`;
+    },
     async inFlightRefIds(refIds) {
       const rows = await tx.$queryRaw<Array<{ refId: string }>>`
         SELECT DISTINCT "refId" FROM chain_transactions
@@ -490,6 +512,24 @@ export function defaultRepairDeps(graceMs = config.MONEY_AUDIT_GRACE_MS): Repair
         select: { refId: true },
       });
       return new Set(rows.map((r) => r.refId).filter((r): r is string => r !== null));
+    },
+    repairClosedPositionMark: async (id) => {
+      const pos = await prisma.position.findUnique({
+        where: { id },
+        select: { id: true, status: true, direction: true, closeReason: true, realisedPnlRaw: true },
+      });
+      if (!pos || (pos.status !== 'CLOSED' && pos.status !== 'STOP_LOSS')) return false;
+      if (pos.closeReason !== 'YES_RESOLVED' && pos.closeReason !== 'NO_RESOLVED' && pos.closeReason !== 'VOIDED') {
+        return false;
+      }
+      const outcome: FinalOutcome =
+        pos.closeReason === 'VOIDED' ? null : pos.closeReason === 'YES_RESOLVED' ? 'Yes' : 'No';
+      const mark = finalityMark(pos.direction, outcome, decimalToBigint(pos.realisedPnlRaw));
+      const res = await prisma.position.updateMany({
+        where: { id: pos.id, status: pos.status, closeReason: pos.closeReason },
+        data: mark,
+      });
+      return res.count === 1;
     },
   };
 }

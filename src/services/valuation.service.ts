@@ -15,6 +15,7 @@
  * `Trade` event (which carries the post-trade reserves) and fall back to
  * `get_market`; `fee_bps` is fixed at market creation and cached.
  */
+import type { Prisma } from '@prisma/client';
 import { now as clockNow } from '../lib/clock';
 import { config } from '../config';
 import { prisma } from '../lib/prisma';
@@ -22,6 +23,7 @@ import { logger } from '../lib/logger';
 import { bigintToDecimalString, decimalToBigint, toDisplayUsdc } from '../lib/amounts';
 import { BPS, MathError, collateralOutForShares, priceYesBps, settleValue } from '../generated/fpmm';
 import { getMarketTwap, getOnChainMarket } from './chain.service';
+import { rpcServer } from './stellar/clients';
 import { ChainError } from './stellar/errors';
 import { indexerStatus } from './indexer.service';
 
@@ -96,6 +98,8 @@ export interface ReserveDeps {
   getMarket(onChainMarketId: bigint): Promise<{ reserve_yes: bigint; reserve_no: bigint; fee_bps: number | bigint }>;
   /** Whether the indexer is demonstrably keeping up (so the newest event is current). */
   indexerFresh(maxAgeLedgers: number): boolean;
+  /** Latest ledger sequence, used as effective ledger for the RPC reserve path (#422). */
+  getLatestLedger?(): Promise<{ sequence: number }>;
 }
 
 /** Seconds per ledger on Stellar, to turn "ledgers behind" into a wall-clock age. */
@@ -119,6 +123,7 @@ export const defaultReserveDeps: ReserveDeps = {
     if (!status.enabled || status.lastLedger === null || !status.updatedAt) return false;
     return Date.now() - Date.parse(status.updatedAt) <= maxAgeLedgers * LEDGER_SECS * 1000;
   },
+  getLatestLedger: () => rpcServer.getLatestLedger(),
 };
 
 const feeCache = new Map<string, bigint>();
@@ -176,17 +181,78 @@ export async function latestReserves(
 
 // ─── Mark to market ──────────────────────────────────────────────────────────
 
+interface MarkInputs {
+  id: string;
+  direction: OutcomeName;
+  sharesRaw: Prisma.Decimal;
+  costBasisRaw: Prisma.Decimal | null;
+  realisedPnlRaw: Prisma.Decimal;
+}
+
+async function writeMark(p: MarkInputs, reserves: MarketReserves, now: Date): Promise<'WRITTEN' | 'CONFLICT'> {
+  const shares = decimalToBigint(p.sharesRaw);
+  const cost = p.costBasisRaw == null ? 0n : decimalToBigint(p.costBasisRaw);
+  const v = valuePosition(p.direction, shares, cost, reserves);
+  const realised = decimalToBigint(p.realisedPnlRaw);
+  const res = await prisma.position.updateMany({
+    where: {
+      id: p.id,
+      status: 'OPEN',
+      sharesRaw: p.sharesRaw,
+      costBasisRaw: p.costBasisRaw,
+      realisedPnlRaw: p.realisedPnlRaw,
+      market: { status: { notIn: ['RESOLVED', 'CANCELLED'] } },
+    },
+    data: {
+      markPriceBps: Number(v.priceBps),
+      markValueRaw: bigintToDecimalString(v.midValueRaw),
+      liquidationValueRaw: bigintToDecimalString(v.liquidationValueRaw),
+      unrealisedPnlRaw: bigintToDecimalString(v.unrealisedPnlRaw),
+      markedAt: now,
+      valuationSource: reserves.source,
+      illiquid: v.illiquid,
+      // Display floats only.
+      currentPrice: Number(v.priceBps) / 10_000,
+      pnl: toDisplayUsdc(realised + v.unrealisedPnlRaw),
+    },
+  });
+  return res.count === 1 ? 'WRITTEN' : 'CONFLICT';
+}
+
+async function readReservesWithFreshness(
+  onChainMarketId: bigint,
+  deps: ReserveDeps,
+): Promise<MarketReserves | null> {
+  const beforeLedger = deps.getLatestLedger
+    ? (await deps.getLatestLedger().catch(() => ({ sequence: 0 }))).sequence
+    : 0;
+  let reserves = await latestReserves(onChainMarketId, DEFAULT_MAX_AGE_LEDGERS, deps);
+  let effectiveLedger = reserves.source === 'indexed' ? reserves.asOfLedger : beforeLedger;
+  const newest = await deps.newestTradeEvent(onChainMarketId).catch(() => null);
+  if (newest && newest.ledger > effectiveLedger) {
+    const retryBeforeLedger = deps.getLatestLedger
+      ? (await deps.getLatestLedger().catch(() => ({ sequence: 0 }))).sequence
+      : newest.ledger;
+    reserves = await latestReserves(onChainMarketId, DEFAULT_MAX_AGE_LEDGERS, deps);
+    effectiveLedger = reserves.source === 'indexed' ? reserves.asOfLedger : retryBeforeLedger;
+    const newestAfter = await deps.newestTradeEvent(onChainMarketId).catch(() => null);
+    if (newestAfter && newestAfter.ledger > effectiveLedger) {
+      return null;
+    }
+  }
+  return reserves;
+}
+
 /**
  * Marks every OPEN position that has shares and an on-chain market. Reserves
- * are read once per market. A market that can't be read is skipped (its
- * positions keep their last mark) so one bad market never aborts the cycle.
- * Float `currentPrice` and `pnl` are derived from the raw values for API
- * compatibility.
+ * are read once per market, and every write is guarded by the exact valuation
+ * inputs it was computed from (#422). A market that can't be read or has
+ * stale reserves is skipped so one bad market never aborts the cycle.
  */
 export async function markOpenPositions(
   deps: ReserveDeps = defaultReserveDeps,
   now = clockNow(),
-): Promise<{ marked: number; skippedMarkets: number }> {
+): Promise<{ marked: number; skippedMarkets: number; conflicts: number; skippedClosed: number }> {
   const positions = await prisma.position.findMany({
     where: { status: 'OPEN', sharesRaw: { not: null } },
     include: { market: { select: { id: true, onChainMarketId: true, status: true } } },
@@ -203,10 +269,12 @@ export async function markOpenPositions(
 
   let marked = 0;
   let skippedMarkets = 0;
+  let conflicts = 0;
+  let skippedClosed = 0;
   for (const [key, group] of byMarket) {
-    let reserves: MarketReserves;
+    let reserves: MarketReserves | null;
     try {
-      reserves = await latestReserves(BigInt(key), DEFAULT_MAX_AGE_LEDGERS, deps);
+      reserves = await readReservesWithFreshness(BigInt(key), deps);
     } catch (err) {
       skippedMarkets++;
       logger.warn(
@@ -215,30 +283,50 @@ export async function markOpenPositions(
       );
       continue;
     }
+    if (!reserves) {
+      skippedMarkets++;
+      logger.debug({ onChainMarketId: key }, 'Reserves superseded by newer indexed Trade; skipping market mark');
+      continue;
+    }
     for (const p of group) {
-      const shares = decimalToBigint(p.sharesRaw!);
-      const cost = p.costBasisRaw == null ? 0n : decimalToBigint(p.costBasisRaw);
-      const v = valuePosition(p.direction, shares, cost, reserves);
-      const realised = decimalToBigint(p.realisedPnlRaw);
-      await prisma.position.update({
-        where: { id: p.id },
-        data: {
-          markPriceBps: Number(v.priceBps),
-          markValueRaw: bigintToDecimalString(v.midValueRaw),
-          liquidationValueRaw: bigintToDecimalString(v.liquidationValueRaw),
-          unrealisedPnlRaw: bigintToDecimalString(v.unrealisedPnlRaw),
-          markedAt: now,
-          valuationSource: reserves.source,
-          illiquid: v.illiquid,
-          // Display floats only.
-          currentPrice: Number(v.priceBps) / 10_000,
-          pnl: toDisplayUsdc(realised + v.unrealisedPnlRaw),
-        },
-      });
+      let outcome = await writeMark(p as unknown as MarkInputs, reserves, now);
+      if (outcome === 'CONFLICT') {
+        conflicts++;
+        logger.debug({ positionId: p.id, onChainMarketId: key }, 'markOpenPositions: write conflicted, re-reading once');
+        const fresh = await prisma.position.findUnique({
+          where: { id: p.id },
+          select: {
+            id: true,
+            direction: true,
+            status: true,
+            sharesRaw: true,
+            costBasisRaw: true,
+            realisedPnlRaw: true,
+            market: { select: { status: true } },
+          },
+        });
+        if (
+          !fresh ||
+          fresh.status !== 'OPEN' ||
+          fresh.sharesRaw == null ||
+          fresh.market?.status === 'RESOLVED' ||
+          fresh.market?.status === 'CANCELLED'
+        ) {
+          skippedClosed++;
+          continue;
+        }
+        outcome = await writeMark(fresh as unknown as MarkInputs, reserves, now);
+        if (outcome === 'CONFLICT') {
+          conflicts++;
+          skippedClosed++;
+          logger.debug({ positionId: p.id, onChainMarketId: key }, 'markOpenPositions: second conflict, skipping');
+          continue;
+        }
+      }
       marked++;
     }
   }
-  return { marked, skippedMarkets };
+  return { marked, skippedMarkets, conflicts, skippedClosed };
 }
 
 // ─── Market-core TWAP mark (#292) ────────────────────────────────────────────

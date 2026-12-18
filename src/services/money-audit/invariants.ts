@@ -111,6 +111,18 @@ export interface TracePublicationRow {
  * through the same REPEATABLE READ transaction, so all of them see one
  * snapshot.
  */
+export interface ClosedPositionStaleMarkRow {
+  id: string;
+  marketId: string;
+  direction: 'YES' | 'NO';
+  status: string;
+  closeReason: string | null;
+  unrealisedPnlRaw: string | null;
+  markPriceBps: number | null;
+  realisedPnlRaw: string;
+  updatedAt: Date;
+}
+
 export interface AuditSnapshot {
   executedTradesWithoutBuySuccess(): Promise<TradeRow[]>;
   positionsWithNonExecutedTrade(): Promise<PositionTradeRow[]>;
@@ -120,6 +132,7 @@ export interface AuditSnapshot {
   confirmedExitsWithoutSellSuccess(): Promise<ExitRow[]>;
   sidePositions(): Promise<SidePositionRow[]>;
   confirmedBuyTracesWithoutTrade(): Promise<TracePublicationRow[]>;
+  closedPositionsWithStaleMark(): Promise<ClosedPositionStaleMarkRow[]>;
   /** The subset of `refIds` with a non-terminal chain_transactions row. */
   inFlightRefIds(refIds: string[]): Promise<Set<string>>;
   /** Indexer cursor (last fully indexed ledger) as of the snapshot. */
@@ -169,6 +182,7 @@ export interface RepairDeps {
   positionExists(tradeId: string): Promise<boolean>;
   loadOutboxRow(id: string): Promise<ChainTransactionRow | null>;
   inFlightRefIds(refIds: string[]): Promise<Set<string>>;
+  repairClosedPositionMark(id: string): Promise<boolean>;
 }
 
 export interface InFlightHints {
@@ -588,6 +602,52 @@ export const traceWithoutTrade: Invariant = {
   },
 };
 
+function expectedFinalityBps(direction: 'YES' | 'NO', closeReason: string): number {
+  if (closeReason === 'VOIDED') return 5_000;
+  if (closeReason === 'YES_RESOLVED') return direction === 'YES' ? 10_000 : 0;
+  return direction === 'NO' ? 10_000 : 0;
+}
+
+/**
+ * Closed/stop-loss positions with a finality closeReason whose unrealisedPnlRaw
+ * is non-zero or whose markPriceBps disagrees with the resolution outcome (#422).
+ */
+export const closedPositionStaleMark: Invariant = {
+  id: 'CLOSED_POSITION_STALE_MARK',
+  severity: 'MEDIUM',
+  async find(db) {
+    const out: Candidate[] = [];
+    for (const p of await db.closedPositionsWithStaleMark()) {
+      if (p.status !== 'CLOSED' && p.status !== 'STOP_LOSS') continue;
+      if (!p.closeReason || !(FINALITY_CLOSE_REASONS as readonly string[]).includes(p.closeReason)) continue;
+      const expectedBps = expectedFinalityBps(p.direction, p.closeReason);
+      const unrealised = p.unrealisedPnlRaw ?? '0';
+      if (unrealised === '0' && p.markPriceBps === expectedBps) continue;
+      out.push({
+        invariant: this.id,
+        severity: this.severity,
+        subjectType: 'position',
+        subjectId: p.id,
+        evidence: {
+          marketId: p.marketId,
+          direction: p.direction,
+          closeReason: p.closeReason,
+          unrealisedPnlRaw: p.unrealisedPnlRaw,
+          markPriceBps: p.markPriceBps,
+          expectedMarkPriceBps: expectedBps,
+        },
+        core: { closeReason: p.closeReason, expectedBps },
+        suggestedRepair: 'FINALITY_MARK',
+        inFlight: { updatedAt: [p.updatedAt] },
+      });
+    }
+    return out;
+  },
+  async repair(c, deps) {
+    return deps.repairClosedPositionMark(c.subjectId);
+  },
+};
+
 export const INVARIANTS: readonly Invariant[] = [
   tradeExecutedWithoutOutbox,
   positionWithoutExecutedTrade,
@@ -597,4 +657,5 @@ export const INVARIANTS: readonly Invariant[] = [
   exitConfirmedNotLanded,
   sharesMismatch,
   traceWithoutTrade,
+  closedPositionStaleMark,
 ];

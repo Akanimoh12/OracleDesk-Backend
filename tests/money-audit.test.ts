@@ -87,6 +87,20 @@ function snapshotOf(w: World): any {
         ...p,
         trades: w.trades.filter((t) => t.marketId === p.marketId && t.status === 'EXECUTED').map((t) => ({ id: t.id, direction: t.direction, createdAt: t.createdAt })),
       })),
+    closedPositionsWithStaleMark: async () =>
+      w.positions
+        .filter((p) => (p.status === 'CLOSED' || p.status === 'STOP_LOSS') && ['YES_RESOLVED', 'NO_RESOLVED', 'VOIDED'].includes(p.closeReason))
+        .map((p) => ({
+          id: p.id,
+          marketId: p.marketId,
+          direction: p.direction,
+          status: p.status,
+          closeReason: p.closeReason,
+          unrealisedPnlRaw: p.unrealisedPnlRaw ?? null,
+          markPriceBps: p.markPriceBps ?? null,
+          realisedPnlRaw: p.realisedPnlRaw ?? '0',
+          updatedAt: p.updatedAt ?? OLD,
+        })),
     inFlightRefIds: async (ids: string[]) =>
       new Set(w.outbox.filter((r) => ids.includes(r.refId) && IN_FLIGHT.includes(r.status)).map((r) => r.refId)),
     indexerCursor: async () => w.cursor,
@@ -154,6 +168,14 @@ async function setup(w: World) {
       loadOutboxRow: async (id: string) => w.outbox.find((r) => r.id === id) ?? null,
       inFlightRefIds: async (ids: string[]) =>
         new Set(w.outbox.filter((r) => ids.includes(r.refId) && IN_FLIGHT.includes(r.status)).map((r) => r.refId)),
+      repairClosedPositionMark: async (id: string) => {
+        const pos = w.positions.find((p) => p.id === id);
+        if (!pos) return false;
+        const { finalityMark } = await import('../src/services/market-finality');
+        const outcome = pos.closeReason === 'VOIDED' ? null : pos.closeReason === 'YES_RESOLVED' ? 'Yes' : 'No';
+        Object.assign(pos, finalityMark(pos.direction, outcome, BigInt(pos.realisedPnlRaw ?? '0')));
+        return true;
+      },
     },
     sinks: [{ name: 'test', send: async (a: unknown) => { db.alerts.push(a); } }],
     liveMode: true,
@@ -615,4 +637,77 @@ test('HTTP: ack requires step-up; the routes exist only once and all are guarded
   const layers = (router as any).stack.filter((l: any) => l.route && String(l.route.path).startsWith('/money-audit'));
   assert.equal(layers.length, 4, 'no unguarded duplicate routes');
   for (const l of layers) assert.ok(l.route.stack.length >= 2, `${l.route.path} has a permission guard`);
+});
+
+test('CLOSED_POSITION_STALE_MARK flags and repairs NO_RESOLVED, VOIDED, and ignores STOP_LOSS (#422)', async () => {
+  const { auditMoney } = await import('../src/services/money-audit/run');
+  const { closedPositionStaleMark } = await import('../src/services/money-audit/invariants');
+  const { finalityMark } = await import('../src/services/market-finality');
+
+  const w = world();
+  w.positions.push(
+    {
+      id: 'p-no', marketId: 'm1', tradeId: 't1', direction: 'YES', status: 'CLOSED',
+      closeReason: 'NO_RESOLVED', unrealisedPnlRaw: '-190000000', markPriceBps: 4100,
+      realisedPnlRaw: '-600000000', updatedAt: OLD,
+    },
+    {
+      id: 'p-void', marketId: 'm2', tradeId: 't2', direction: 'NO', status: 'CLOSED',
+      closeReason: 'VOIDED', unrealisedPnlRaw: '5000000', markPriceBps: 2000,
+      realisedPnlRaw: '0', updatedAt: OLD,
+    },
+    {
+      id: 'p-sl', marketId: 'm3', tradeId: 't3', direction: 'YES', status: 'STOP_LOSS',
+      closeReason: 'STOP_LOSS_TRIGGERED', unrealisedPnlRaw: '-50000000', markPriceBps: 3500,
+      realisedPnlRaw: '-50000000', updatedAt: OLD,
+    },
+  );
+  const { deps, db } = await setup(w);
+  const summary = await auditMoney(
+    { dryRun: false, now: NOW, autoRepair: true, graceMs: 120_000 },
+    { ...deps, invariants: [closedPositionStaleMark] },
+  );
+  assert.equal(summary.findings, 2);
+  assert.equal(summary.repaired, 2);
+  assert.equal(db.findings.some((f) => f.subjectId === 'p-sl'), false);
+  assert.equal(w.positions[0].unrealisedPnlRaw, '0');
+  assert.equal(w.positions[0].markPriceBps, 0);
+  assert.equal(w.positions[1].unrealisedPnlRaw, '0');
+  assert.equal(w.positions[1].markPriceBps, 5000);
+  assert.equal(w.positions[2].markPriceBps, 3500);
+
+  // finalityMark matches applyMarketFinality output
+  assert.deepEqual(finalityMark('YES', 'No', -600_000_000n), {
+    unrealisedPnlRaw: '0',
+    markValueRaw: '0',
+    liquidationValueRaw: '0',
+    markPriceBps: 0,
+    currentPrice: 0,
+    pnl: -600,
+    illiquid: false,
+  });
+});
+
+test('repair-closed-position-marks --dry-run changes nothing and reports affected rows (#422)', async () => {
+  const { repairClosedPositionMarks } = await import('../scripts/repair-closed-position-marks');
+  let updateCalls = 0;
+  const db: any = {
+    position: {
+      findMany: async () => [
+        {
+          id: 'p1', marketId: 'm1', status: 'CLOSED', direction: 'YES',
+          closeReason: 'NO_RESOLVED', unrealisedPnlRaw: '-190000000', markPriceBps: 4100, realisedPnlRaw: '-600000000',
+        },
+      ],
+      updateMany: async () => { updateCalls++; return { count: 1 }; },
+    },
+  };
+  const dry = await repairClosedPositionMarks({ dryRun: true, db });
+  assert.equal(dry.affected.length, 1);
+  assert.equal(dry.repaired, 0);
+  assert.equal(updateCalls, 0);
+
+  const live = await repairClosedPositionMarks({ dryRun: false, db });
+  assert.equal(live.repaired, 1);
+  assert.equal(updateCalls, 1);
 });

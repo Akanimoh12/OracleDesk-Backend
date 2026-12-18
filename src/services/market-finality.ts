@@ -22,6 +22,27 @@ export type FinalityResult = 'APPLIED' | 'CORRECTED' | 'UNCHANGED' | 'CONFLICT';
 export const isFinalityWrite = (r: FinalityResult): boolean => r === 'APPLIED' || r === 'CORRECTED';
 
 /**
+ * Pure final mark values written when a market resolves or is voided (#422).
+ * Shared by `applyMarketFinality` and the `CLOSED_POSITION_STALE_MARK` repair.
+ */
+export function finalityMark(
+  direction: 'YES' | 'NO',
+  outcome: FinalOutcome,
+  realisedPnlRaw: bigint,
+) {
+  const priceBps = outcome === null ? 5_000 : (direction === outcome.toUpperCase() ? 10_000 : 0);
+  return {
+    unrealisedPnlRaw: '0',
+    markValueRaw: '0',
+    liquidationValueRaw: '0',
+    markPriceBps: priceBps,
+    currentPrice: priceBps / 10_000,
+    pnl: toDisplayUsdc(realisedPnlRaw),
+    illiquid: false,
+  };
+}
+
+/**
  * Marks the market final and closes its open positions in one transaction.
  *
  * Guarded by `chainSyncedLedger`: the write applies only if the row has not
@@ -112,7 +133,6 @@ export async function applyMarketFinality(
         ? sharesRaw / 2n
         : (position.direction === outcome.toUpperCase() ? sharesRaw : 0n);
       const realisedPnlRaw = decimalToBigint(position.realisedPnlRaw) + payoutRaw - costBasisRaw;
-      const priceBps = outcome === null ? 5_000 : (position.direction === outcome.toUpperCase() ? 10_000 : 0);
       await tx.position.update({
         where: { id: position.id },
         data: {
@@ -123,13 +143,7 @@ export async function applyMarketFinality(
           costBasisRaw: '0',
           realisedCollateralRaw: bigintToDecimalString(decimalToBigint(position.realisedCollateralRaw) + payoutRaw),
           realisedPnlRaw: bigintToDecimalString(realisedPnlRaw),
-          unrealisedPnlRaw: '0',
-          markValueRaw: '0',
-          liquidationValueRaw: '0',
-          markPriceBps: priceBps,
-          currentPrice: priceBps / 10_000,
-          pnl: toDisplayUsdc(realisedPnlRaw),
-          illiquid: false,
+          ...finalityMark(position.direction, outcome, realisedPnlRaw),
         },
       });
     }
