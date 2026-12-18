@@ -1,0 +1,6 @@
+-- Distinct trader scan skip reasons (#397).
+SET lock_timeout = '5s';
+
+ALTER TYPE "AgentDecisionReason" ADD VALUE IF NOT EXISTS 'MARKET_DEADLINE_EXCEEDED';
+ALTER TYPE "AgentDecisionReason" ADD VALUE IF NOT EXISTS 'MARKET_NOT_STARTED';
+ALTER TYPE "AgentDecisionReason" ADD VALUE IF NOT EXISTS 'MARKET_ANALYSIS_ABORTED';
