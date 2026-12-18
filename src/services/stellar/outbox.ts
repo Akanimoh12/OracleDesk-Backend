@@ -23,13 +23,23 @@
  * marked handled (the caller's error path is the handler), so worker-driven
  * handlers only fire for rows no caller is waiting on.
  */
+import os from 'node:os';
 import { Keypair, Transaction, TransactionBuilder, rpc } from '@stellar/stellar-sdk';
 import type { Prisma } from '@prisma/client';
 import { config } from '../../config';
 import { getChainCache } from '../../lib/chain-cache';
 import { logger } from '../../lib/logger';
+import {
+  acquireLease,
+  assertLeaseHeld,
+  dbNow,
+  LeaseLostError,
+  releaseLease,
+  renewLease,
+  type LeaseDb,
+  type PgLease,
+} from '../../lib/pg-lease';
 import { prisma } from '../../lib/prisma';
-import { RedisUnavailableError, getRedis, releaseLock, renewLock } from '../../lib/redis';
 import { readClients, rpcServer } from './clients';
 import { contractErrorName } from './errors';
 import { FeeBumpCapExceeded, buildFeeBump, innerInclusionPerOp, planBump } from './fee-bump';
@@ -74,6 +84,8 @@ export interface ChainTransactionRow {
   attempts: number;
   error: string | null;
   handledAt: Date | null;
+  leaseHolder?: string | null;
+  leaseExpiresAt?: Date | null;
   updatedAt?: Date;
 }
 
@@ -108,7 +120,7 @@ export interface OutboxStore {
 
 // Prisma's client is generated from the schema; the cast keeps this module
 // compilable before `prisma generate` has run for the new columns.
-const outbox = () => (prisma as unknown as {
+const outbox = (client: typeof prisma | Prisma.TransactionClient = prisma) => (client as unknown as {
   chainTransaction: {
     create(args: unknown): Promise<ChainTransactionRow>;
     upsert(args: unknown): Promise<ChainTransactionRow>;
@@ -121,23 +133,25 @@ const outbox = () => (prisma as unknown as {
 }).chainTransaction;
 
 const PRISMA_STORES = new WeakSet<OutboxStore>();
+const FENCED_STORES = new WeakSet<OutboxStore>();
 
-export function prismaOutboxStore(): OutboxStore {
+export function prismaOutboxStore(client: typeof prisma | Prisma.TransactionClient = prisma): OutboxStore {
+  const db = outbox(client);
   const store: OutboxStore = {
     async create(data) {
-      return outbox().create({ data });
+      return db.create({ data });
     },
     async transition(id, from, to, patch = {}) {
-      const moved = await outbox().updateMany({
+      const moved = await db.updateMany({
         where: { id, status: { in: from } },
         data: { status: to, ...patch },
       });
       if (moved.count === 0) return null;
-      return outbox().findUnique({ where: { id } });
+      return db.findUnique({ where: { id } });
     },
     async findInFlight(now, signedGraceMs) {
       const grace = new Date(now.getTime() - signedGraceMs);
-      return outbox().findMany({
+      return db.findMany({
         where: {
           OR: [
             { status: { in: ['SUBMITTED', 'PENDING'] } },
@@ -149,7 +163,7 @@ export function prismaOutboxStore(): OutboxStore {
       });
     },
     async findUnhandled() {
-      return outbox().findMany({
+      return db.findMany({
         where: { status: { in: [...TERMINAL_STATUSES] }, handledAt: null },
         orderBy: { createdAt: 'asc' },
         take: 50,
@@ -157,21 +171,21 @@ export function prismaOutboxStore(): OutboxStore {
     },
     async findByAnyHash(hashes) {
       if (hashes.length === 0) return null;
-      return outbox().findFirst({
+      return db.findFirst({
         where: { OR: [{ hash: { in: hashes } }, { landedHash: { in: hashes } }, { feeBumpHashes: { hasSome: hashes } }] },
       });
     },
     async findById(id) {
-      return outbox().findUnique({ where: { id } });
+      return db.findUnique({ where: { id } });
     },
     async findByRef(kind, refId) {
-      return outbox().findMany({ where: { kind, refId }, orderBy: { createdAt: 'desc' }, take: 5 });
+      return db.findMany({ where: { kind, refId }, orderBy: { createdAt: 'desc' }, take: 5 });
     },
     async markHandled(id) {
-      await outbox().updateMany({ where: { id, handledAt: null }, data: { handledAt: new Date() } });
+      await db.updateMany({ where: { id, handledAt: null }, data: { handledAt: new Date() } });
     },
     async recordBump(row, outerHash, envelope) {
-      const moved = await outbox().updateMany({
+      const moved = await db.updateMany({
         where: { id: row.id, bumpAttempts: row.bumpAttempts, status: { in: ['SUBMITTED', 'PENDING'] } },
         data: {
           bumpAttempts: row.bumpAttempts + 1,
@@ -182,11 +196,53 @@ export function prismaOutboxStore(): OutboxStore {
       return moved.count > 0;
     },
     async recordError(id, error) {
-      await outbox().updateMany({ where: { id }, data: { error } });
+      await db.updateMany({ where: { id }, data: { error } });
     },
   };
   PRISMA_STORES.add(store);
   return store;
+}
+
+/**
+ * Wraps an OutboxStore so every state-changing write checks the Postgres
+ * recovery lease inside the same transaction (`FOR SHARE`) before mutating.
+ */
+export function fencedOutboxStore(
+  base: OutboxStore,
+  lease: PgLease,
+  assertFn: (tx: Prisma.TransactionClient, lease: PgLease) => Promise<void> = assertLeaseHeld,
+): OutboxStore {
+  const isPrisma = PRISMA_STORES.has(base);
+  const runWrite = async <T>(
+    prismaOp: (txStore: OutboxStore) => Promise<T>,
+    baseOp: () => Promise<T>,
+  ): Promise<T> => {
+    if (isPrisma) {
+      return prisma.$transaction(async (tx) => {
+        await assertFn(tx, lease);
+        return prismaOp(prismaOutboxStore(tx));
+      });
+    }
+    await assertFn(prisma as unknown as Prisma.TransactionClient, lease);
+    return baseOp();
+  };
+  const fenced: OutboxStore = {
+    create: (data) => runWrite((s) => s.create(data), () => base.create(data)),
+    transition: (id, from, to, patch) =>
+      runWrite((s) => s.transition(id, from, to, patch), () => base.transition(id, from, to, patch)),
+    findInFlight: (now, signedGraceMs) => base.findInFlight(now, signedGraceMs),
+    findUnhandled: () => base.findUnhandled(),
+    findByAnyHash: (hashes) => base.findByAnyHash(hashes),
+    findById: (id) => base.findById(id),
+    findByRef: (kind, refId) => base.findByRef(kind, refId),
+    markHandled: (id) => runWrite((s) => s.markHandled(id), () => base.markHandled(id)),
+    recordBump: (row, outerHash, envelope) =>
+      runWrite((s) => s.recordBump(row, outerHash, envelope), () => base.recordBump(row, outerHash, envelope)),
+    recordError: (id, error) => runWrite((s) => s.recordError(id, error), () => base.recordError(id, error)),
+  };
+  if (isPrisma) PRISMA_STORES.add(fenced);
+  FENCED_STORES.add(fenced);
+  return fenced;
 }
 
 // ─── Completion handlers ─────────────────────────────────────────────────────
@@ -251,6 +307,10 @@ export interface CompleteOutboxOptions {
   store?: OutboxStore;
   /** 'caller': the live caller reports or rebuilds, so the kind handler is skipped. */
   domain?: 'handler' | 'caller';
+  /** Fenced recovery lease (#389): checked inside the write transaction when present. */
+  lease?: PgLease;
+  /** Test hook to override lease assertion for in-memory stores. */
+  assertLease?: (tx: Prisma.TransactionClient, lease: PgLease) => Promise<void>;
 }
 
 async function runPostCommitHooks(hooks: Array<() => Promise<void> | void>): Promise<void> {
@@ -281,7 +341,11 @@ export async function completeOutboxRow(
   // Nothing to run for the domain, so one conditional update closes the row.
   if (opts.domain === 'caller' && opts.transition) {
     const { from = [...IN_FLIGHT], to, patch } = opts.transition;
-    const closed = await (opts.store ?? prismaOutboxStore()).transition(rowId, from, to, {
+    const baseStore = opts.store ?? prismaOutboxStore();
+    const targetStore = opts.lease && !FENCED_STORES.has(baseStore)
+      ? fencedOutboxStore(baseStore, opts.lease, opts.assertLease)
+      : baseStore;
+    const closed = await targetStore.transition(rowId, from, to, {
       ...patch,
       handledAt: new Date(),
     });
@@ -291,6 +355,9 @@ export async function completeOutboxRow(
 
   // In-memory OutboxStore path for unit tests that don't use Postgres.
   if (opts.store && !PRISMA_STORES.has(opts.store)) {
+    if (opts.lease) {
+      await (opts.assertLease ?? assertLeaseHeld)(prisma as unknown as Prisma.TransactionClient, opts.lease);
+    }
     let row = typeof rowOrId === 'string' ? await opts.store.findById(rowId) : rowOrId;
     if (!row) return null;
     if (opts.transition) {
@@ -320,6 +387,9 @@ export async function completeOutboxRow(
   const kindHint = typeof rowOrId === 'string' ? 'unknown' : rowOrId.kind;
   const committed = await trackHandlerRun(kindHint, async () => {
     return prisma.$transaction(async (tx) => {
+      if (opts.lease) {
+        await (opts.assertLease ?? assertLeaseHeld)(tx, opts.lease);
+      }
       const rows = await tx.$queryRaw<ChainTransactionRow[]>`
         SELECT * FROM "chain_transactions" WHERE "id" = ${rowId} FOR UPDATE`;
       let locked = rows[0] ?? null;
@@ -383,9 +453,15 @@ export async function runCompletionHandler(
   row: ChainTransactionRow,
   outcome: CompletionOutcome,
   store?: OutboxStore,
+  lease?: PgLease,
+  assertLease?: (tx: Prisma.TransactionClient, lease: PgLease) => Promise<void>,
 ): Promise<void> {
   if (row.handledAt) return;
-  await completeOutboxRow(row, outcome, store ? { store } : {});
+  await completeOutboxRow(row, outcome, {
+    ...(store ? { store } : {}),
+    ...(lease ? { lease } : {}),
+    ...(assertLease ? { assertLease } : {}),
+  });
 }
 
 // ─── Handler failure streaks (#220) ──────────────────────────────────────────
@@ -558,8 +634,16 @@ export interface RecoverDeps {
   ledgerOverride?: number;
   feePayer?: Keypair;
   signedGraceMs?: number;
-  /** Redis holding the per-row leases (#221); defaults to the shared client. */
-  leaseRedis?: LeaseRedis;
+  /** Fenced Postgres recovery lease (#389) held by the current pass. */
+  lease?: PgLease;
+  /** Aborted when the recovery lease is lost mid-pass (#389). */
+  signal?: AbortSignal;
+  /** Test hook for overriding lease checks on in-memory stores. */
+  leaseAssert?: (tx: Prisma.TransactionClient, lease: PgLease) => Promise<void>;
+  /** Database handle for acquiring/renewing/releasing the Postgres lease. */
+  leaseDb?: LeaseDb;
+  /** Override recovery lease TTL (ms) for tests. */
+  leaseTtlMs?: number;
 }
 
 export interface RecoveryStats {
@@ -708,7 +792,7 @@ export async function recoverRow(
     const moved = await completeOutboxRow(
       row,
       { status: 'FAILED', error: 'abandoned before signing' },
-      { transition: { from: ['BUILT'], to: 'FAILED', patch: { error: 'abandoned before signing' } }, store: deps.store },
+      { transition: { from: ['BUILT'], to: 'FAILED', patch: { error: 'abandoned before signing' } }, store: deps.store, lease: deps.lease, assertLease: deps.leaseAssert },
     );
     if (moved) {
       await releaseSpend(moved.id).catch((err) => logger.warn({ err, outboxId: moved.id }, 'outbox: could not release abandoned fee reservation'));
@@ -752,6 +836,8 @@ export async function recoverRow(
           },
           landedHash: landed.hash,
           store: deps.store,
+          lease: deps.lease,
+          assertLease: deps.leaseAssert,
         },
       );
       if (moved) {
@@ -767,6 +853,8 @@ export async function recoverRow(
         {
           transition: { from: [...IN_FLIGHT], to: 'FAILED', patch: { landedHash: landed.hash, error } },
           store: deps.store,
+          lease: deps.lease,
+          assertLease: deps.leaseAssert,
         },
       );
       if (moved) {
@@ -793,7 +881,7 @@ export async function recoverRow(
     const moved = await completeOutboxRow(
       row,
       { status: 'EXPIRED', txHash: row.hash },
-      { transition: { from: [...IN_FLIGHT], to: 'EXPIRED', patch: { error: 'expired by timebounds' } }, store: deps.store },
+      { transition: { from: [...IN_FLIGHT], to: 'EXPIRED', patch: { error: 'expired by timebounds' } }, store: deps.store, lease: deps.lease, assertLease: deps.leaseAssert },
     );
     if (moved) {
       await releaseSpend(moved.id).catch((err) => logger.warn({ err, outboxId: moved.id }, 'outbox: could not release expired fee reservation'));
@@ -825,7 +913,7 @@ export async function recoverRow(
         const moved = await completeOutboxRow(
           row,
           { status: 'FAILED', error: 'rejected on resubmit' },
-          { transition: { from: ['SIGNED'], to: 'FAILED', patch: { error: 'rejected on resubmit' } }, store: deps.store },
+          { transition: { from: ['SIGNED'], to: 'FAILED', patch: { error: 'rejected on resubmit' } }, store: deps.store, lease: deps.lease, assertLease: deps.leaseAssert },
         );
         if (moved) {
           await releaseSpend(moved.id).catch((err) => logger.warn({ err, outboxId: moved.id }, 'outbox: could not release rejected fee reservation'));
@@ -850,7 +938,7 @@ export async function recoverRow(
   })) {
     return stats;
   }
-  if (await bumpRow(row, server, feePayerKeypair(deps), store, deps.store !== undefined)) stats.bumped++;
+  if (await bumpRow(row, server, feePayerKeypair(deps), store, deps.store !== undefined, deps.lease, deps.leaseAssert)) stats.bumped++;
   return stats;
 }
 
@@ -859,15 +947,18 @@ export async function recoverRow(
  * for terminal rows a crash left unhandled, and fee-bump stuck submissions.
  */
 export async function recoverInFlight(deps: RecoverDeps = {}): Promise<RecoveryStats> {
-  const store = deps.store ?? prismaOutboxStore();
+  const baseStore = deps.store ?? prismaOutboxStore();
+  const store = deps.lease && !FENCED_STORES.has(baseStore)
+    ? fencedOutboxStore(baseStore, deps.lease, deps.leaseAssert)
+    : baseStore;
   const stats: RecoveryStats = { resolved: 0, resubmitted: 0, expired: 0, handled: 0, bumped: 0 };
   const now = deps.now ? new Date(deps.now() * 1000) : new Date();
-  // Per-row lease shared with the admin console (#221). The worker fails open
-  // when Redis is down: admin actions fail closed then, so nothing can race it.
-  const lease = { redis: deps.leaseRedis, failOpen: true };
+  const leaseNow = PRISMA_STORES.has(baseStore) ? await dbNow(deps.leaseDb) : undefined;
+  const leaseOpts: RowLeaseOptions = { store: baseStore, now: leaseNow, db: deps.leaseDb };
 
   // Crash between a terminal transition and its handler: run the handler now.
   for (const listed of await store.findUnhandled()) {
+    if (deps.signal?.aborted) break;
     const leased = await withRowLease(listed.id, async () => {
       try {
         const row = await freshRow(store, listed, (r) => TERMINAL_STATUSES.includes(r.status as OutboxStatus) && !r.handledAt);
@@ -880,26 +971,31 @@ export async function recoverInFlight(deps: RecoverDeps = {}): Promise<RecoveryS
             txHash: row.landedHash ?? row.hash,
             error: row.error,
           },
-          deps.store,
+          store,
+          deps.lease,
+          deps.leaseAssert,
         );
         stats.handled++;
       } catch (err) {
+        if (err instanceof LeaseLostError) throw err;
         logger.error({ err, outboxId: listed.id, kind: listed.kind }, 'outbox: completion handler failed; will retry');
       }
-    }, lease);
+    }, leaseOpts);
     if (leased === 'BUSY') logger.debug({ outboxId: listed.id }, 'outbox: row leased elsewhere; skipped this pass');
   }
 
   for (const listed of await store.findInFlight(now, deps.signedGraceMs ?? SIGNED_GRACE_MS)) {
+    if (deps.signal?.aborted) break;
     const leased = await withRowLease(listed.id, async () => {
       try {
         const row = await freshRow(store, listed, (r) => r.status === listed.status);
         if (!row) return;
         await recoverRow(row, { ...deps, store }, stats);
       } catch (err) {
+        if (err instanceof LeaseLostError) throw err;
         logger.warn({ err: err instanceof Error ? err.message : err, outboxId: listed.id }, 'outbox: recovery of one row failed; next pass retries');
       }
-    }, lease);
+    }, leaseOpts);
     if (leased === 'BUSY') logger.debug({ outboxId: listed.id }, 'outbox: row leased elsewhere; skipped this pass');
   }
   return stats;
@@ -924,6 +1020,8 @@ async function bumpRow(
   feePayer: Keypair,
   store: OutboxStore,
   useCustomStore = false,
+  lease?: PgLease,
+  assertLease?: (tx: Prisma.TransactionClient, lease: PgLease) => Promise<void>,
 ): Promise<boolean> {
   let inner: Transaction;
   try {
@@ -991,10 +1089,8 @@ async function bumpRow(
         withTimeout('rpc-confirm', () => server.getTransaction(row.hash!)),
       );
       if (recheck.status === 'SUCCESS' || recheck.status === 'FAILED') {
-        if (recheck.status === 'SUCCESS') await settleLanded(row, row.hash, BigInt((recheck as any).feeCharged ?? outer.fee)).catch((err) => logger.warn({ err, outboxId: row.id }, 'outbox: could not settle fee reservation'));
-        else await releaseBumpReservations(row);
         const value = recheck.status === 'SUCCESS' ? parseReturnValue(row, (recheck as { returnValue?: unknown }).returnValue) : undefined;
-        await completeOutboxRow(
+        const moved = await completeOutboxRow(
           row,
           { status: recheck.status, value, txHash: row.hash },
           {
@@ -1005,8 +1101,14 @@ async function bumpRow(
             },
             landedHash: recheck.status === 'SUCCESS' ? row.hash : null,
             store: useCustomStore ? store : undefined,
+            lease,
+            assertLease,
           },
         );
+        if (moved) {
+          if (recheck.status === 'SUCCESS') await settleLanded(row, row.hash, BigInt((recheck as any).feeCharged ?? outer.fee)).catch((err) => logger.warn({ err, outboxId: row.id }, 'outbox: could not settle fee reservation'));
+          else await releaseBumpReservations(row);
+        }
       }
     }
   } catch (err) {
@@ -1016,7 +1118,7 @@ async function bumpRow(
   return true;
 }
 
-// ─── Per-row lease (#221) ────────────────────────────────────────────────────
+// ─── Per-row lease (#221, #389) ──────────────────────────────────────────────
 
 /**
  * Lease TTL. Renewed every third of it while the holder runs, so an action
@@ -1025,69 +1127,93 @@ async function bumpRow(
  */
 export const ROW_LEASE_TTL_MS = 30_000;
 
-export type LeaseRedis = Pick<ReturnType<typeof getRedis>, 'set' | 'eval'>;
-
-let leaseRedisForTest: LeaseRedis | null = null;
-
-/** Visible for tests: route every row lease through this client (null resets). */
-export function setRowLeaseRedisForTest(redis: LeaseRedis | null): void {
-  leaseRedisForTest = redis;
-}
-
-export function rowLeaseKey(id: string): string {
-  return `outbox:row:${id}`;
-}
-
 export interface RowLeaseOptions {
-  redis?: LeaseRedis;
   ttlMs?: number;
-  /**
-   * When Redis is unavailable: false (default, admin actions) throws
-   * RedisUnavailableError so the caller fails closed; true (the worker) runs
-   * fn without a lease, relying on the compare-and-set transitions.
-   */
-  failOpen?: boolean;
+  /** Custom OutboxStore for unit tests; uses Postgres when omitted or Prisma-backed. */
+  store?: OutboxStore;
+  /** Database timestamp from `SELECT now()` for the current pass. */
+  now?: Date;
+  /** Database handle for Postgres `SELECT now()` in tests. */
+  db?: LeaseDb;
+}
+
+const memoryRowLeases = new WeakMap<OutboxStore, Map<string, { holder: string; expiresAt: number }>>();
+
+function memoryLeaseMap(store: OutboxStore): Map<string, { holder: string; expiresAt: number }> {
+  let map = memoryRowLeases.get(store);
+  if (!map) {
+    map = new Map();
+    memoryRowLeases.set(store, map);
+  }
+  return map;
 }
 
 /**
- * Runs fn while holding the per-row lease `outbox:row:<id>`, shared by the
- * recovery worker and the admin console so they never process the same row
- * at the same moment. Returns 'BUSY' without running fn when another holder
- * has it. The lease is a single non-waiting `SET NX PX` with an unpredictable
- * token, renewed with renewLock and released with releaseLock
- * (compare-and-delete); acquireLock's FIFO waiter queue is not used because
- * neither caller waits for a busy row.
+ * Runs `fn` while holding the per-row Postgres lease on `chain_transactions`
+ * (`lease_holder` / `lease_expires_at`), shared by the recovery worker and the
+ * admin console so they never process the same row at the same moment. Returns
+ * `'BUSY'` without running `fn` when another holder has a live lease.
  */
 export async function withRowLease<T>(id: string, fn: () => Promise<T>, opts: RowLeaseOptions = {}): Promise<T | 'BUSY'> {
-  const redis = (opts.redis ?? leaseRedisForTest ?? getRedis()) as ReturnType<typeof getRedis>;
   const ttlMs = opts.ttlMs ?? ROW_LEASE_TTL_MS;
-  const key = rowLeaseKey(id);
   const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-  let acquired: boolean;
-  try {
-    acquired = (await redis.set(key, token, 'PX', ttlMs, 'NX')) === 'OK';
-  } catch (err) {
-    if (!opts.failOpen) {
-      throw err instanceof RedisUnavailableError ? err : new RedisUnavailableError('Redis is unavailable for the outbox row lease', err);
+
+  if (opts.store && !PRISMA_STORES.has(opts.store)) {
+    const leases = memoryLeaseMap(opts.store);
+    const nowMs = Date.now();
+    const existing = leases.get(id);
+    if (existing && existing.expiresAt >= nowMs) return 'BUSY';
+    leases.set(id, { holder: token, expiresAt: nowMs + ttlMs });
+    const renew = setInterval(() => {
+      const cur = leases.get(id);
+      if (cur && cur.holder === token) {
+        cur.expiresAt = Date.now() + ttlMs;
+      } else {
+        logger.warn({ outboxId: id }, 'outbox: row lease lost while still processing');
+      }
+    }, Math.max(50, Math.floor(ttlMs / 3)));
+    renew.unref?.();
+    try {
+      return await fn();
+    } finally {
+      clearInterval(renew);
+      const cur = leases.get(id);
+      if (cur && cur.holder === token) leases.delete(id);
     }
-    logger.debug({ err: err instanceof Error ? err.message : err, outboxId: id }, 'outbox: row lease unavailable; proceeding unleased');
-    return fn();
   }
-  if (!acquired) return 'BUSY';
+
+  const now = opts.now ?? await dbNow(opts.db);
+  const got = await outbox().updateMany({
+    where: {
+      id,
+      OR: [{ leaseExpiresAt: null }, { leaseExpiresAt: { lt: now } }],
+    },
+    data: {
+      leaseHolder: token,
+      leaseExpiresAt: new Date(now.getTime() + ttlMs),
+    },
+  });
+  if (got.count === 0) return 'BUSY';
 
   const renew = setInterval(() => {
-    renewLock(key, token, ttlMs, redis)
-      .then((held) => {
-        if (!held) logger.warn({ outboxId: id }, 'outbox: row lease lost while still processing');
-      })
-      .catch(() => undefined);
+    void (async () => {
+      const renewAt = await dbNow(opts.db);
+      const renewed = await outbox().updateMany({
+        where: { id, leaseHolder: token },
+        data: { leaseExpiresAt: new Date(renewAt.getTime() + ttlMs) },
+      });
+      if (renewed.count === 0) logger.warn({ outboxId: id }, 'outbox: row lease lost while still processing');
+    })().catch(() => undefined);
   }, Math.max(50, Math.floor(ttlMs / 3)));
   renew.unref?.();
   try {
     return await fn();
   } finally {
     clearInterval(renew);
-    await releaseLock(key, token, redis).catch(() => undefined);
+    await outbox().updateMany({
+      where: { id, leaseHolder: token },
+      data: { leaseHolder: null, leaseExpiresAt: null },
+    }).catch(() => undefined);
   }
 }
 
@@ -1106,32 +1232,63 @@ async function freshRow(
 
 // ─── Worker ──────────────────────────────────────────────────────────────────
 
-const LOCK_KEY = 'outbox:recover';
+export const RECOVERY_LEASE_NAME = 'outbox:recover';
 
-/** Runs fn under a best-effort Redis lock so one instance recovers at a time. */
-async function withRecoveryLock(fn: () => Promise<void>): Promise<void> {
-  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-  let locked = false;
+export interface RecoveryLeaseOptions {
+  ttlMs?: number;
+  holder?: string;
+  db?: LeaseDb;
+  onLease?: (lease: PgLease | null) => void;
+}
+
+/**
+ * Runs `fn` under a fenced Postgres lease (`worker_leases`). Fails closed:
+ * skips and logs if the lease is held elsewhere or Postgres is unavailable.
+ */
+export async function withRecoveryLease(
+  fn: (lease: PgLease, signal: AbortSignal) => Promise<void>,
+  opts: RecoveryLeaseOptions = {},
+): Promise<boolean> {
+  const ttlMs = opts.ttlMs ?? config.OUTBOX_RECOVERY_LEASE_TTL_MS;
+  const holder = opts.holder ?? `${os.hostname()}:${process.pid}:${Math.random().toString(36).slice(2)}`;
+  const db = opts.db ?? prisma;
+  let lease: PgLease | null;
   try {
-    const res = await getRedis().set(LOCK_KEY, token, 'PX', Math.max(config.OUTBOX_POLL_MS * 2, 30_000), 'NX');
-    locked = res === 'OK';
+    lease = await acquireLease(RECOVERY_LEASE_NAME, holder, ttlMs, db);
   } catch (err) {
-    // Redis down: recover anyway. Transitions are compare-and-set, so a second
-    // concurrent recoverer cannot double-apply; the lock only avoids wasted work.
-    logger.warn({ err: err instanceof Error ? err.message : err }, 'outbox: recovery lock unavailable; proceeding');
-    locked = true;
+    logger.warn({ err: err instanceof Error ? err.message : err }, 'outbox: recovery lease unavailable; skipping pass');
+    return false;
   }
-  if (!locked) return;
+  if (!lease) {
+    logger.debug('outbox: recovery lease held elsewhere');
+    return false;
+  }
+
+  opts.onLease?.(lease);
+  const ac = new AbortController();
+  const renewEveryMs = Math.max(50, Math.floor(ttlMs / 3));
+  const renewTimer = setInterval(() => {
+    void renewLease(lease!, db)
+      .then((ok) => {
+        if (!ok) {
+          logger.warn({ lease: lease!.name, holder: lease!.holder }, 'outbox: recovery lease lost; aborting pass');
+          ac.abort(new LeaseLostError(lease!.name, lease!.holder));
+        }
+      })
+      .catch((err) => {
+        logger.warn({ err: err instanceof Error ? err.message : err }, 'outbox: recovery lease renewal failed; aborting pass');
+        ac.abort(err);
+      });
+  }, renewEveryMs);
+  renewTimer.unref?.();
+
   try {
-    await fn();
+    await fn(lease, ac.signal);
+    return true;
   } finally {
-    try {
-      const redis = getRedis();
-      const current = await redis.get(LOCK_KEY);
-      if (current === token) await redis.del(LOCK_KEY);
-    } catch {
-      /* lock expires on its own */
-    }
+    clearInterval(renewTimer);
+    opts.onLease?.(null);
+    await releaseLease(lease, db).catch(() => undefined);
   }
 }
 
@@ -1158,35 +1315,60 @@ export function outboxWorkerRunning(): boolean {
 
 /**
  * Starts the recovery worker: one pass immediately (resolving whatever a
- * previous process left in flight), then every OUTBOX_POLL_MS. Returns a stop
- * function for shutdown; in-flight rows are picked up on the next boot.
+ * previous process left in flight), then every OUTBOX_POLL_MS. Returns an
+ * async stop function for shutdown that awaits the active pass and releases
+ * the recovery lease.
  */
-export function startOutboxWorker(deps: RecoverDeps = {}): () => void {
+export function startOutboxWorker(deps: RecoverDeps = {}): () => Promise<void> {
   let stopped = false;
   let timer: NodeJS.Timeout | null = null;
+  let activePass: Promise<void> | null = null;
+  let activeLease: PgLease | null = null;
   const handlersReady = loadCompletionHandlers().catch((err) => {
     logger.error({ err }, 'outbox: completion handlers failed to load; recovery still resolves rows');
   });
   const tick = async () => {
     await handlersReady;
-    try {
-      await withRecoveryLock(async () => {
-        const stats = await recoverInFlight(deps);
-        if (stats.resolved || stats.resubmitted || stats.expired || stats.handled || stats.bumped) {
-          logger.info({ ...stats }, 'outbox: recovery pass');
-        }
-      });
-    } catch (err) {
-      logger.warn({ err: err instanceof Error ? err.message : err }, 'outbox: recovery pass failed; will retry');
-    }
+    if (stopped) return;
+    const pass = (async () => {
+      try {
+        await withRecoveryLease(
+          async (lease, signal) => {
+            const stats = await recoverInFlight({ ...deps, lease, signal });
+            if (stats.resolved || stats.resubmitted || stats.expired || stats.handled || stats.bumped) {
+              logger.info({ ...stats }, 'outbox: recovery pass');
+            }
+          },
+          {
+            ttlMs: deps.leaseTtlMs,
+            db: deps.leaseDb,
+            onLease: (l) => {
+              activeLease = l;
+            },
+          },
+        );
+      } catch (err) {
+        logger.warn({ err: err instanceof Error ? err.message : err }, 'outbox: recovery pass failed; will retry');
+      }
+    })();
+    activePass = pass;
+    await pass;
+    if (activePass === pass) activePass = null;
     if (!stopped) timer = setTimeout(tick, config.OUTBOX_POLL_MS);
   };
   void tick();
   workerRunning = true;
   logger.info({ pollMs: config.OUTBOX_POLL_MS }, 'outbox recovery worker started');
-  return () => {
+  return async () => {
     stopped = true;
     workerRunning = false;
     if (timer) clearTimeout(timer);
+    if (activePass) {
+      await activePass.catch(() => undefined);
+    }
+    if (activeLease) {
+      await releaseLease(activeLease, deps.leaseDb).catch(() => undefined);
+      activeLease = null;
+    }
   };
 }

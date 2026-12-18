@@ -556,6 +556,9 @@ export const envObjectSchema = z
     // Recovery worker interval; it resolves non-terminal chain_transactions.
     OUTBOX_POLL_MS: z.string().default('5000').transform(Number)
       .pipe(z.number().int().min(250)),
+    // TTL in milliseconds for the fenced Postgres outbox recovery lease (#389).
+    OUTBOX_RECOVERY_LEASE_TTL_MS: z.string().default('30000').transform(Number)
+      .pipe(z.number().int().min(5000)),
     // How long a live write waits inline for confirmation before returning
     // CHAIN_PENDING and leaving resolution to the worker.
     OUTBOX_INLINE_WAIT_MS: z.string().default('30000').transform(Number)
