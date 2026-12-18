@@ -166,13 +166,13 @@ export async function computePortfolioRisk(seed?: number): Promise<PortfolioRisk
       positionId: string;
       marketId: string;
       category: string;
-      closeTime: Date;
-      side: string;
-      sharesRaw: bigint | null;
+      expiryTimestamp: Date;
+      direction: string;
+      sharesRaw: bigint;
       liquidationValueRaw: bigint;
-      settlementYesRaw: bigint;
-      settlementNoRaw: bigint;
-      settlementVoidRaw: bigint;
+      settlementYesRaw: string;
+      settlementNoRaw: string;
+      settlementVoidRaw: string;
       probabilityEstimate: number | null;
       currentYesProb: number;
     }>
@@ -181,17 +181,17 @@ export async function computePortfolioRisk(seed?: number): Promise<PortfolioRisk
       p.id               AS "positionId",
       p."marketId",
       m.category,
-      m."closeTime",
-      p.side,
+      m."expiryTimestamp",
+      p.direction,
       p."sharesRaw",
       p."liquidationValueRaw",
-      p."settlementValueRaw"->>'yes'   AS "settlementYesRaw",
-      p."settlementValueRaw"->>'no'    AS "settlementNoRaw",
-      p."settlementValueRaw"->>'void'  AS "settlementVoidRaw",
+      COALESCE(CAST((p."settledPayoffRaw"->'yes')::text AS numeric), '0')   AS "settlementYesRaw",
+      COALESCE(CAST((p."settledPayoffRaw"->'no')::text AS numeric), '0')    AS "settlementNoRaw",
+      COALESCE(CAST((p."settledPayoffRaw"->'void')::text AS numeric), '0')  AS "settlementVoidRaw",
       (SELECT rt."probabilityEstimate"
        FROM reasoning_traces rt
        WHERE rt."marketId" = p."marketId"
-         AND rt.kind = 'TRADER'
+         AND rt."agentType" = 'TRADER'
        ORDER BY rt."createdAt" DESC
        LIMIT 1
       )                                AS "probabilityEstimate",
@@ -211,13 +211,13 @@ export async function computePortfolioRisk(seed?: number): Promise<PortfolioRisk
     const pRaw = row.probabilityEstimate;
     if (pRaw == null) flags.staleForecasts = true;
     const pYes = clamp(pRaw ?? row.currentYesProb);
-    const pVoid = 0; // pVoid from settleValue logic; use 0 for markets without void
+    const pVoid = 0; // pVoid calculated from share payoff outcomes in settleValue logic
     positions.push({
       positionId: row.positionId,
       marketId: row.marketId,
       category: row.category,
-      closeTime: row.closeTime,
-      side: row.side as 'YES' | 'NO',
+      closeTime: row.expiryTimestamp,
+      side: (row.direction === 'YES' ? 'YES' : 'NO') as 'YES' | 'NO',
       sharesRaw: row.sharesRaw,
       markRaw: row.liquidationValueRaw,
       settlementYesRaw: BigInt(row.settlementYesRaw ?? 0),
@@ -248,8 +248,8 @@ export async function computePortfolioRisk(seed?: number): Promise<PortfolioRisk
       Array.from({ length: n }, (__, j) => {
         if (i === j) return 1;
         const rho = pairCorrelation(
-          { category: positions[i].category } as any,
-          { category: positions[j].category } as any,
+          { id: positions[i].marketId, category: positions[i].category },
+          { id: positions[j].marketId, category: positions[j].category },
           snapshot,
         ).rho;
         return rho * RISK_RHO_SHRINK;
@@ -286,9 +286,13 @@ export async function computePortfolioRisk(seed?: number): Promise<PortfolioRisk
     const rawM = Array.from({ length: m }, (_, i) =>
       Array.from({ length: m }, (__, j) => {
         if (i === j) return 1;
-        const ci = positions.find((p) => p.marketId === uniqueMarkets[i])!.category;
-        const cj = positions.find((p) => p.marketId === uniqueMarkets[j])!.category;
-        const rho = pairCorrelation({ category: ci } as any, { category: cj } as any, snapshot).rho;
+        const pi = positions.find((p) => p.marketId === uniqueMarkets[i])!;
+        const pj = positions.find((p) => p.marketId === uniqueMarkets[j])!;
+        const rho = pairCorrelation(
+          { id: pi.marketId, category: pi.category },
+          { id: pj.marketId, category: pj.category },
+          snapshot,
+        ).rho;
         return rho * RISK_RHO_SHRINK;
       }),
     );

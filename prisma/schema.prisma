@@ -1381,6 +1381,23 @@ model CorrelationSnapshot {
   @@map("correlation_snapshots")
 }
 
+/// Portfolio risk Monte Carlo snapshot (#280, #500): VaR, ES, worst-case and cluster losses.
+model PortfolioRiskSnapshot {
+  id                      String   @id @default(uuid())
+  computedAt              DateTime @default(now()) @db.Timestamptz(3)
+  correlationSnapshotId   String?
+  inputsHash              String
+  paths                   Int
+  /// VaR, ES, worst-case, cluster losses, exposures by category and week, HHI; all in raw base units.
+  metrics                 Json
+  /// truncated, psdFallback, staleForecasts, unvalued position count.
+  flags                   Json
+  durationMs              Int
+
+  @@index([computedAt])
+  @@map("portfolio_risk_snapshots")
+}
+
 /// One drift finding from the market lifecycle reconciler (#83).
 model MarketDriftReport {
   id              String   @id @default(uuid())
