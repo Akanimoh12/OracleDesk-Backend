@@ -1,3 +1,4 @@
+import type { LeaseDb } from '../../src/lib/pg-lease';
 import type { ChainTransactionRow as Row, OutboxStore as Store } from '../../src/services/stellar/outbox';
 
 /**
@@ -11,6 +12,7 @@ export const blankRow = (): Omit<Row, 'id' | 'kind'> => ({
   minTime: null, maxTime: null, ledger: null, resultXdr: null, returnValue: null,
   innerFee: null, resourceFee: null, feeBumpHashes: [], feeBumpEnvelopes: null,
   landedHash: null, bumpAttempts: 0, attempts: 0, error: null, handledAt: null,
+  leaseHolder: null, leaseExpiresAt: null,
   updatedAt: new Date(0),
 });
 
@@ -97,4 +99,93 @@ export function memoryStore(): MemoryStore {
     },
   };
   return store;
+}
+
+export interface FakeLeaseRow {
+  name: string;
+  holder: string;
+  fencingToken: bigint;
+  expiresAtMs: number;
+}
+
+export interface FakeLeaseDb extends LeaseDb {
+  leases: Map<string, FakeLeaseRow>;
+  nowMs: number;
+  failNext: Error | null;
+}
+
+/**
+ * In-memory simulation of the Postgres `worker_leases` table for unit tests
+ * of `src/lib/pg-lease.ts` and `outbox.ts` (#389).
+ */
+export function fakeLeaseDb(initialNowMs = 1_800_000_000_000): FakeLeaseDb {
+  const leases = new Map<string, FakeLeaseRow>();
+  const db: FakeLeaseDb = {
+    leases,
+    nowMs: initialNowMs,
+    failNext: null,
+    async $queryRaw<T = unknown>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T> {
+      if (db.failNext) {
+        const err = db.failNext;
+        db.failNext = null;
+        throw err;
+      }
+      const sql = strings.join(' ');
+      if (sql.includes('INSERT INTO worker_leases')) {
+        const [name, holder, ttlMs] = values as [string, string, number];
+        const existing = leases.get(name);
+        if (!existing) {
+          const row: FakeLeaseRow = {
+            name,
+            holder,
+            fencingToken: 1n,
+            expiresAtMs: db.nowMs + Number(ttlMs),
+          };
+          leases.set(name, row);
+          return [{ fencing_token: row.fencingToken }] as unknown as T;
+        }
+        if (existing.expiresAtMs < db.nowMs) {
+          existing.holder = holder;
+          existing.fencingToken += 1n;
+          existing.expiresAtMs = db.nowMs + Number(ttlMs);
+          return [{ fencing_token: existing.fencingToken }] as unknown as T;
+        }
+        return [] as unknown as T;
+      }
+      if (sql.includes('FROM worker_leases')) {
+        const [name] = values as [string];
+        const row = leases.get(name);
+        if (!row) return [] as unknown as T;
+        return [{ fencing_token: row.fencingToken, live: row.expiresAtMs > db.nowMs }] as unknown as T;
+      }
+      if (sql.includes('SELECT now()')) {
+        return [{ now: new Date(db.nowMs) }] as unknown as T;
+      }
+      throw new Error(`FakeLeaseDb: unsupported query: ${sql}`);
+    },
+    async $executeRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<number> {
+      if (db.failNext) {
+        const err = db.failNext;
+        db.failNext = null;
+        throw err;
+      }
+      const sql = strings.join(' ');
+      if (sql.includes('UPDATE worker_leases') && sql.includes('expires_at > now()')) {
+        const [ttlMs, name, token] = values as [number, string, bigint];
+        const row = leases.get(name);
+        if (!row || row.fencingToken !== BigInt(token) || row.expiresAtMs <= db.nowMs) return 0;
+        row.expiresAtMs = db.nowMs + Number(ttlMs);
+        return 1;
+      }
+      if (sql.includes('UPDATE worker_leases') && sql.includes('expires_at = now()')) {
+        const [name, token] = values as [string, bigint];
+        const row = leases.get(name);
+        if (!row || row.fencingToken !== BigInt(token)) return 0;
+        row.expiresAtMs = db.nowMs;
+        return 1;
+      }
+      throw new Error(`FakeLeaseDb: unsupported execute: ${sql}`);
+    },
+  };
+  return db;
 }

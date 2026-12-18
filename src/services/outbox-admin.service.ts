@@ -31,7 +31,6 @@ import { Address, FeeBumpTransaction, Transaction, TransactionBuilder, scValToNa
 import { config } from '../config';
 import { logger } from '../lib/logger';
 import { prisma } from '../lib/prisma';
-import { RedisUnavailableError } from '../lib/redis';
 import { AppError } from '../middlewares/error.middleware';
 import { rpcServer } from './stellar/clients';
 import { contractErrorName } from './stellar/errors';
@@ -45,7 +44,6 @@ import {
   runCompletionHandler,
   withRowLease,
   type ChainTransactionRow,
-  type LeaseRedis,
   type LedgerExpiry,
   type OutboxStatus,
   type OutboxStore,
@@ -445,7 +443,6 @@ export interface OutboxAdminDeps {
   server?: RecoveryRpc;
   store?: OutboxStore;
   db?: LinkedRowsDb;
-  leaseRedis?: LeaseRedis;
   /** Clears handledAt only if it still holds the loaded value (CAS). */
   clearHandled?: (id: string, handledAt: Date) => Promise<boolean>;
   audit?: (entry: OutboxAuditEntry) => Promise<void>;
@@ -534,17 +531,9 @@ async function prismaClearHandled(id: string, handledAt: Date): Promise<boolean>
 
 const hashesOf = (row: ChainTransactionRow) => [row.hash, ...(row.feeBumpHashes ?? [])].filter((h): h is string => !!h);
 
-/** Runs an action under the row lease: 409 OUTBOX_ROW_BUSY when held, 503 when Redis is down. */
+/** Runs an action under the Postgres row lease: 409 OUTBOX_ROW_BUSY when held. */
 async function leased<T>(id: string, deps: OutboxAdminDeps, fn: () => Promise<T>): Promise<T> {
-  let result: T | 'BUSY';
-  try {
-    result = await withRowLease(id, fn, { redis: deps.leaseRedis });
-  } catch (err) {
-    if (err instanceof RedisUnavailableError) {
-      throw new AppError(503, 'OUTBOX_LEASE_UNAVAILABLE', 'The outbox row lease is unavailable (Redis down); refusing to act without it');
-    }
-    throw err;
-  }
+  const result = await withRowLease(id, fn, { store: deps.store });
   if (result === 'BUSY') {
     throw new AppError(409, 'OUTBOX_ROW_BUSY', 'The recovery worker or another operator is processing this row; retry shortly');
   }

@@ -74,3 +74,32 @@ test('HEALTH_CRITICAL accepts the chain-write probes and rejects unknown names (
   assert.throws(() => loadConfig({ DATABASE_URL: 'x', HEALTH_CRITICAL: 'database,fee_payer' }), /HEALTH_CRITICAL/);
   assert.throws(() => loadConfig({ DATABASE_URL: 'x', HEALTH_CHAIN_WRITER: 'maybe' }), /HEALTH_CHAIN_WRITER/);
 });
+
+test('TRADER_SCAN_BUDGET_MS is validated against CYCLE_DEADLINE_MS and TRADER_MARKET_DEADLINE_MS (#397)', async () => {
+  const { loadConfig } = await import('../src/config');
+  assert.throws(
+    () => loadConfig({ DATABASE_URL: 'x', TRADER_SCAN_BUDGET_MS: '600000', CYCLE_DEADLINE_MS: '600000' }),
+    /TRADER_SCAN_BUDGET_MS/,
+  );
+  assert.throws(
+    () => loadConfig({ DATABASE_URL: 'x', TRADER_SCAN_BUDGET_MS: '10000', TRADER_MARKET_DEADLINE_MS: '30000' }),
+    /TRADER_SCAN_BUDGET_MS/,
+  );
+  const c = loadConfig({ DATABASE_URL: 'x', TRADER_SCAN_BUDGET_MS: '120000', TRADER_MARKET_DEADLINE_MS: '30000', CYCLE_DEADLINE_MS: '600000' });
+  assert.equal(c.TRADER_SCAN_BUDGET_MS, 120_000);
+});
+
+test('SEQ_LOCK_MAX_HOLD_MS and STELLAR_RPC_TRANSPORT_TIMEOUT_MS are validated (#409)', async () => {
+  const { loadConfig } = await import('../src/config');
+  assert.throws(
+    () => loadConfig({ DATABASE_URL: 'x', SEQ_LOCK_MAX_HOLD_MS: '30000', TIMEOUT_RPC_WRITE_MS: '45000', TIMEOUT_RPC_READ_MS: '8000' }),
+    /SEQ_LOCK_MAX_HOLD_MS/,
+  );
+  assert.throws(
+    () => loadConfig({ DATABASE_URL: 'x', STELLAR_RPC_TRANSPORT_TIMEOUT_MS: '45000', TIMEOUT_RPC_WRITE_MS: '45000' }),
+    /STELLAR_RPC_TRANSPORT_TIMEOUT_MS/,
+  );
+  const c = loadConfig({ DATABASE_URL: 'x' });
+  assert.equal(c.STELLAR_RPC_TRANSPORT_TIMEOUT_MS, 60_000);
+  assert.equal(c.SEQ_LOCK_MAX_HOLD_MS, 120_000);
+});

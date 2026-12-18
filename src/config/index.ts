@@ -275,6 +275,8 @@ export const envObjectSchema = z
 
     // ── Stellar ───────────────────────────────────────────────────────────
     STELLAR_RPC_URL: z.string().url().default('https://soroban-testnet.stellar.org'),
+    /** HTTP transport timeout (ms) applied to every rpc.Server httpClient (#409). */
+    STELLAR_RPC_TRANSPORT_TIMEOUT_MS: z.string().default('60000').transform(Number).pipe(z.number().int().min(100)),
     STELLAR_NETWORK_PASSPHRASE: z.string().default(Networks.TESTNET),
     MARKET_CORE_CONTRACT_ID: optionalContract,
     TREASURY_CONTRACT_ID: optionalContract,
@@ -375,6 +377,8 @@ export const envObjectSchema = z
     // sequence number. The TTL must cover simulate + sign + sendTransaction.
     SEQ_LOCK_TTL_MS: z.string().default('45000').transform(Number).pipe(z.number().int().min(1000)),
     SEQ_LOCK_HEARTBEAT_MS: z.string().default('15000').transform(Number).pipe(z.number().int().min(1000)),
+    /** Maximum duration (ms) a writer may keep renewing a source-account lock (#409). */
+    SEQ_LOCK_MAX_HOLD_MS: z.string().default('120000').transform(Number).pipe(z.number().int().min(1000)),
     SEQ_LOCK_WAIT_MS: z.string().default('120000').transform(Number).pipe(z.number().int().min(0)),
 
     // ── Write retry policy (#40) ──────────────────────────────────────────
@@ -445,6 +449,8 @@ export const envObjectSchema = z
     // Shape: { "trade": [{ "windowSeconds": 3600, "budget": "25000000" }] }.
     FEE_SPEND_BUDGETS_JSON: optionalString,
     FEE_SPEND_ENFORCE: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+    /** Alert threshold (0..1) for failed-transaction fee spend vs op-class budget (#503). */
+    FEE_FAILED_SPEND_ALERT_RATIO: z.string().default('0.5').transform(Number).pipe(z.number().min(0).max(1)),
     FEE_STATS_CACHE_MS: z.string().default('10000').transform(Number).pipe(z.number().int().positive()),
     FEE_STATS_MAX_AGE_MS: z.string().default('60000').transform(Number).pipe(z.number().int().positive()),
 
@@ -556,6 +562,9 @@ export const envObjectSchema = z
     // Recovery worker interval; it resolves non-terminal chain_transactions.
     OUTBOX_POLL_MS: z.string().default('5000').transform(Number)
       .pipe(z.number().int().min(250)),
+    // TTL in milliseconds for the fenced Postgres outbox recovery lease (#389).
+    OUTBOX_RECOVERY_LEASE_TTL_MS: z.string().default('30000').transform(Number)
+      .pipe(z.number().int().min(5000)),
     // How long a live write waits inline for confirmation before returning
     // CHAIN_PENDING and leaving resolution to the worker.
     OUTBOX_INLINE_WAIT_MS: z.string().default('30000').transform(Number)
@@ -761,8 +770,10 @@ export const envObjectSchema = z
     PUBLIC_PORTFOLIO_DELAY_SECONDS: z.string().default('3600').transform(Number).pipe(z.number().int().min(0)),
     /** How long a PENDING buy with no outbox row yet still counts as in flight (#455). */
     TRADER_INFLIGHT_GRACE_MS: z.string().default('120000').transform(Number).pipe(z.number().int().min(0)),
-    /** Per-market analysis deadline in milliseconds. */
+    /** Per-market analysis deadline in milliseconds, measured from when that market's analysis starts. */
     TRADER_MARKET_DEADLINE_MS: z.string().default('30000').transform(Number).pipe(z.number().int().positive()),
+    /** Total scan budget in milliseconds for Step 4 of a trader cycle (#397). */
+    TRADER_SCAN_BUDGET_MS: z.string().default('300000').transform(Number).pipe(z.number().int().positive()),
     // ── Market-core TWAP and breakers (#292) ──────────────────────────────
     /** Window for the manipulation-resistant YES-price TWAP used by risk decisions. */
     TWAP_WINDOW_SECS: z.string().default('300').transform(Number).pipe(z.number().int().min(30).max(3600)),
@@ -1366,6 +1377,29 @@ export const envSchema = envObjectSchema
     }
     if (env.FEE_SPEND_ENFORCE && !env.FEE_SPEND_BUDGETS_JSON) {
       ctx.addIssue({ code: 'custom', path: ['FEE_SPEND_BUDGETS_JSON'], message: 'is required when FEE_SPEND_ENFORCE=true' });
+    }
+    if (env.TRADER_SCAN_BUDGET_MS >= env.CYCLE_DEADLINE_MS) {
+      ctx.addIssue({ code: 'custom', path: ['TRADER_SCAN_BUDGET_MS'], message: 'must be less than CYCLE_DEADLINE_MS' });
+    }
+    if (env.TRADER_SCAN_BUDGET_MS < env.TRADER_MARKET_DEADLINE_MS) {
+      ctx.addIssue({ code: 'custom', path: ['TRADER_SCAN_BUDGET_MS'], message: 'must be >= TRADER_MARKET_DEADLINE_MS' });
+    }
+    if (env.STELLAR_RPC_TRANSPORT_TIMEOUT_MS <= env.TIMEOUT_RPC_WRITE_MS) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['STELLAR_RPC_TRANSPORT_TIMEOUT_MS'],
+        message: 'must exceed TIMEOUT_RPC_WRITE_MS so per-dependency withTimeout fires first',
+      });
+    }
+    if (
+      env.SEQ_LOCK_MAX_HOLD_MS <= env.TIMEOUT_RPC_WRITE_MS + env.TIMEOUT_RPC_READ_MS ||
+      env.SEQ_LOCK_MAX_HOLD_MS <= env.SEQ_LOCK_HEARTBEAT_MS
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['SEQ_LOCK_MAX_HOLD_MS'],
+        message: 'must exceed TIMEOUT_RPC_WRITE_MS + TIMEOUT_RPC_READ_MS and SEQ_LOCK_HEARTBEAT_MS',
+      });
     }
   });
 

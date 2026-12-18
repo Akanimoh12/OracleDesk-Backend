@@ -26,7 +26,7 @@ import {
 } from '../services/treasury-budget.service';
 import { toDisplayUsdc, usdcFromNumber } from '../lib/amounts';
 import { config } from '../config';
-import { runMarketAnalyses } from './trader-scheduler';
+import { runMarketAnalyses, type MarketOutcomeStatus } from './trader-scheduler';
 import { logger } from '../lib/logger';
 import { correlation, newId } from '../lib/context';
 import { canonicalJson, sha256Hex } from '../utils/hash.util';
@@ -686,22 +686,47 @@ export async function runTraderPolicy(
 
   // Circuit breaker: abort the scan if too many consecutive stale-price markets (#266).
   let consecutiveStale = 0;
+  const scanStart = env.clock.now().getTime();
   const scheduled = await runMarketAnalyses(
-    activeMarkets.map((market) => ({ marketId: market.id, deadlineAt: env.clock.now().getTime() + config.TRADER_MARKET_DEADLINE_MS })),
+    activeMarkets.map((market) => ({ marketId: market.id, budgetMs: config.TRADER_MARKET_DEADLINE_MS })),
     async (task, marketSignal) => {
       const market = activeMarkets.find((candidate) => candidate.id === task.marketId);
       if (!market) throw new Error(`market ${task.marketId} disappeared from candidate set`);
       return analyzeAndTradeMarket(env, params, cycle, market, signals, recordDecision, marketSignal);
     },
     // All time comes from the env clock so a replay's deadlines do not depend on wall-clock speed (#466).
-    { concurrency: config.TRADER_MARKET_CONCURRENCY, signal, now: () => env.clock.now().getTime() },
+    {
+      concurrency: config.TRADER_MARKET_CONCURRENCY,
+      signal,
+      now: () => env.clock.now().getTime(),
+      scanDeadlineAt: scanStart + config.TRADER_SCAN_BUDGET_MS,
+    },
   );
+  const REASON: Record<Exclude<MarketOutcomeStatus, 'DONE'>, AgentDecisionReason> = {
+    NOT_STARTED: 'MARKET_NOT_STARTED' as AgentDecisionReason,
+    DEADLINE_EXCEEDED: 'MARKET_DEADLINE_EXCEEDED' as AgentDecisionReason,
+    CYCLE_ABORTED: 'MARKET_ANALYSIS_ABORTED' as AgentDecisionReason,
+    FAILED: 'MARKET_ANALYSIS_FAILED' as AgentDecisionReason,
+  };
+  const counts: Record<MarketOutcomeStatus, number> = {
+    DONE: 0,
+    NOT_STARTED: 0,
+    DEADLINE_EXCEEDED: 0,
+    CYCLE_ABORTED: 0,
+    FAILED: 0,
+  };
   for (const result of scheduled) {
-    signal?.throwIfAborted();
+    counts[result.status]++;
     if (result.status !== 'DONE') {
-      await recordDecision({ kind: 'SKIP', reasonCode: 'PRICE_SOURCE_DOWN', data: { marketId: result.marketId, status: result.status, error: result.error } });
+      await recordDecision({
+        kind: 'SKIP',
+        reasonCode: REASON[result.status],
+        marketId: result.marketId,
+        data: { status: result.status, elapsedMs: result.elapsedMs, error: result.error },
+      });
       continue;
     }
+    signal?.throwIfAborted();
     const stale = result.value;
     if (stale) {
       consecutiveStale++;
@@ -718,8 +743,15 @@ export async function runTraderPolicy(
       consecutiveStale = 0;
     }
   }
+  if (counts.NOT_STARTED > 0) {
+    await recordDecision({
+      kind: 'SKIP',
+      reasonCode: 'MARKET_NOT_STARTED' as AgentDecisionReason,
+      data: { scan: counts },
+    });
+  }
 
-  logger.info('Trader Agent: cycle complete');
+  logger.info({ scan: counts }, 'Trader Agent: cycle complete');
 }
 
 /** Returns true when the market was skipped due to a stale price (for circuit breaker tracking). */

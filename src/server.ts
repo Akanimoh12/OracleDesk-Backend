@@ -51,7 +51,7 @@ let throttle: SocketThrottle | null = null;
 let stopSlowGuard: (() => void) | null = null;
 let stopStreamMonitor: (() => void) | null = null;
 let closeStreamAdapter: (() => Promise<void>) | null = null;
-let stopOutboxWorker: (() => void) | null = null;
+let stopOutboxWorker: (() => Promise<void>) | null = null;
 let stopOpsAlerts: (() => void) | null = null;
 
 const rejectionLogState = new Map<string, { count: number; lastLog: number }>();
@@ -145,7 +145,7 @@ async function bootstrap(): Promise<void> {
 
   // 1c. Transaction outbox recovery (#35): resolve whatever a previous process
   // left in flight before the indexer and crons start issuing new writes, then
-  // keep recovering on an interval (one instance at a time via a Redis lock).
+  // keep recovering on an interval (one instance at a time via a fenced Postgres lease).
   if (rolePlan.startOutbox) {
     stopOutboxWorker = startOutboxWorker();
     // Channel balances feed the pool's healthy flags and the channels probe
@@ -357,7 +357,7 @@ async function bootstrap(): Promise<void> {
   onShutdown('stop-intake', 'event-listener', async () => { stopEventListener?.(); }, 2_000);
   onShutdown('stop-producers', 'crons', async () => { stopAllScheduledJobs(); }, 1_000);
   onShutdown('stop-producers', 'spec-monitor', async () => { stopSpecMonitor?.(); }, 1_000);
-  onShutdown('stop-producers', 'outbox-worker', async () => { stopOutboxWorker?.(); }, 3_000);
+  onShutdown('stop-producers', 'outbox-worker', async () => { await stopOutboxWorker?.(); }, 3_000);
   onShutdown('stop-producers', 'fanout', async () => { if (stopFanout) await stopFanout(); }, 5_000);
   onShutdown('stop-producers', 'secret-refresh', async () => { stopSecretRefresh?.(); }, 1_000);
   onShutdown('stop-producers', 'ops-alerts', async () => { stopOpsAlerts?.(); }, 1_000);

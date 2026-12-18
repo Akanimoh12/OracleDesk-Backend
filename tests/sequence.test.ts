@@ -139,3 +139,52 @@ test('syncSequence reads the account sequence from RPC into Redis', async () => 
   assert.equal(await syncSequence(agent, { rpc: net.rpc, redis: redis as any }), 42n);
   assert.equal(await redis.get([...redis.store.keys()].find((k) => k.startsWith('seq:') && !k.endsWith(':fence'))!), '42');
 });
+
+test('withSourceAccount caps renewals at maxHoldMs, aborts ctx.signal and refuses ctx.renew() past cap (#409)', async () => {
+  const { withSourceAccount, SequenceLockLost } = await import('../src/services/stellar/sequence');
+  const { FakeRedis, fakeRpc } = await import('./helpers/fake-redis');
+  const redis = new FakeRedis();
+  let clock = 1_000;
+  let renewCalls = 0;
+  const origEval = redis.eval.bind(redis);
+  redis.eval = async (script: string, numKeys: number, ...rest: string[]) => {
+    if (script.includes('PEXPIRE')) renewCalls++;
+    return origEval(script, numKeys, ...rest);
+  };
+
+  await withSourceAccount(
+    'GACCOUNT_CAP',
+    async (ctx) => {
+      assert.equal(ctx.signal.aborted, false);
+      clock += 150;
+      await ctx.renew();
+      assert.equal(ctx.signal.aborted, true, 'ctx.signal aborted when cap reached');
+      assert.throws(() => ctx.assertHeld(), SequenceLockLost);
+      assert.equal(renewCalls, 0, 'ctx.renew() past cap does not extend the key');
+    },
+    {
+      maxHoldMs: 100,
+      deps: { redis: redis as never, rpc: fakeRpc(10n) as never, now: () => clock },
+    },
+  );
+});
+
+test('opts.signal abort propagates to ctx.signal immediately (#409)', async () => {
+  const { withSourceAccount } = await import('../src/services/stellar/sequence');
+  const { FakeRedis, fakeRpc } = await import('./helpers/fake-redis');
+  const redis = new FakeRedis();
+  const parent = new AbortController();
+
+  await withSourceAccount(
+    'GACCOUNT_ABORT',
+    async (ctx) => {
+      assert.equal(ctx.signal.aborted, false);
+      parent.abort(new Error('cycle cancelled'));
+      assert.equal(ctx.signal.aborted, true);
+    },
+    {
+      signal: parent.signal,
+      deps: { redis: redis as never, rpc: fakeRpc(5n) as never },
+    },
+  );
+});
