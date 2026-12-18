@@ -25,6 +25,7 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 import { config } from '../config';
+import { createRpcServer } from './stellar/clients';
 import { prisma } from '../lib/prisma';
 import { getRedis, withRedis } from '../lib/redis';
 import { logger } from '../lib/logger';
@@ -121,9 +122,7 @@ export function setNonceStore(next: Sep45NonceStore | null): Sep45NonceStore {
 }
 
 function rpcServerForSep45(): rpc.Server {
-  return new rpc.Server(config.SEP45_RPC_URL || config.STELLAR_RPC_URL, {
-    allowHttp: (config.SEP45_RPC_URL || config.STELLAR_RPC_URL).startsWith('http://'),
-  });
+  return createRpcServer(config.SEP45_RPC_URL || config.STELLAR_RPC_URL, 'sep45');
 }
 
 function getSimulator(): Simulator {

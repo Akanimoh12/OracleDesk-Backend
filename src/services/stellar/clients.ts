@@ -72,7 +72,7 @@ function wrapBindingClient<T extends object>(client: T, label: string): T {
   const anyClient = client as Record<string, unknown>;
   for (const field of ['server', 'rpcServer'] as const) {
     const inner = anyClient[field];
-    if (inner && typeof inner === 'object') {
+    if (inner && typeof inner === 'object' && inner !== rpcServer) {
       try {
         anyClient[field] = wrapRpcServer(inner as object, `${label}.${field}`);
       } catch {
@@ -81,7 +81,7 @@ function wrapBindingClient<T extends object>(client: T, label: string): T {
     }
   }
   const opts = anyClient.options as Record<string, unknown> | undefined;
-  if (opts && typeof opts.server === 'object' && opts.server !== null) {
+  if (opts && typeof opts.server === 'object' && opts.server !== null && opts.server !== rpcServer) {
     try {
       opts.server = wrapRpcServer(opts.server as object, `${label}.options.server`);
     } catch {
@@ -91,12 +91,23 @@ function wrapBindingClient<T extends object>(client: T, label: string): T {
   return client;
 }
 
-export const rpcServer = wrapRpcServer(
-  new rpc.Server(config.STELLAR_RPC_URL, {
-    allowHttp: config.STELLAR_RPC_URL.startsWith('http://'),
-  }),
-  'rpcServer',
-);
+/**
+ * Creates a Soroban RPC server with an explicit HTTP transport timeout
+ * (`httpClient.defaults.timeout`) so hung connections never stall indefinitely (#409).
+ */
+export function createRpcServer(url: string, label: string, timeoutMs = config.STELLAR_RPC_TRANSPORT_TIMEOUT_MS): rpc.Server {
+  const server = new rpc.Server(url, {
+    allowHttp: url.startsWith('http://'),
+  });
+  // rpc.Server.Options.timeout is declared in @stellar/stellar-sdk 16.x but not applied by the constructor.
+  const httpClient = (server as unknown as { httpClient?: { defaults?: { timeout?: number } } }).httpClient;
+  if (httpClient?.defaults) {
+    httpClient.defaults.timeout = timeoutMs;
+  }
+  return wrapRpcServer(server, label);
+}
+
+export const rpcServer = createRpcServer(config.STELLAR_RPC_URL, 'rpcServer');
 
 export type Signer = Pick<ClientOptions, 'publicKey' | 'signTransaction' | 'signAuthEntry'>;
 export type SignerRole = 'MARKET_MAKER' | 'TRADER' | 'OPS';
@@ -119,6 +130,7 @@ export function baseOptions(contractId: string, signer: Signer = {}): ClientOpti
   return {
     contractId,
     rpcUrl: config.STELLAR_RPC_URL,
+    server: rpcServer as unknown as ClientOptions['server'],
     networkPassphrase: config.STELLAR_NETWORK_PASSPHRASE,
     allowHttp: config.STELLAR_RPC_URL.startsWith('http://'),
     ...({ timeoutInSeconds: Math.ceil(config.TIMEOUT_RPC_WRITE_MS / 1000) } as object),
