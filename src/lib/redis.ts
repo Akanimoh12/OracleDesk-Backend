@@ -174,16 +174,45 @@ else
 end`;
 
 /**
- * Write a cached sequence number, but only when the caller's fencing token is
- * at least as new as the token that last wrote it. A holder that lost its lock
- * (and therefore its token is older) can never move the sequence backwards.
+ * Write a cached sequence number, but only when the caller still owns the lock
+ * (`KEYS[3]` == `ARGV[3]`) and its fencing token is at least as new as the
+ * token that last wrote it. A holder that lost its lock can never move the
+ * sequence backwards.
  */
 export const ADVANCE_SEQUENCE_SCRIPT = `
+if redis.call('GET', KEYS[3]) ~= ARGV[3] then
+  return 0
+end
 local stored = redis.call('GET', KEYS[2])
 if stored and tonumber(stored) > tonumber(ARGV[2]) then
   return 0
 end
 redis.call('SET', KEYS[1], ARGV[1])
+redis.call('SET', KEYS[2], ARGV[2])
+return 1`;
+
+/**
+ * Fenced, lock-checked resync of the cached sequence number (#406).
+ *
+ * KEYS[1]=seq, KEYS[2]=seq fence, KEYS[3]=lock
+ * ARGV[1]=token, ARGV[2]=fence, ARGV[3]=rpcSeq, ARGV[4]=mode ('raise' | 'lower')
+ *
+ * Sequences are int64 (> 2^53), so comparisons use decimal string length then
+ * lexical order rather than Lua `tonumber`.
+ */
+export const RESYNC_SEQUENCE_SCRIPT = `
+if redis.call('GET', KEYS[3]) ~= ARGV[1] then
+  return -1
+end
+local storedFence = redis.call('GET', KEYS[2])
+if storedFence and tonumber(storedFence) > tonumber(ARGV[2]) then
+  return -2
+end
+local cached = redis.call('GET', KEYS[1])
+if ARGV[4] == 'raise' and cached and (#cached > #ARGV[3] or (#cached == #ARGV[3] and cached >= ARGV[3])) then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[3])
 redis.call('SET', KEYS[2], ARGV[2])
 return 1`;
 
@@ -310,14 +339,52 @@ export async function releaseLock(key: string, token: string, redis: Redis = get
   await redis.eval(RELEASE_LOCK_SCRIPT, 1, key, token);
 }
 
-/** Advance the cached sequence to `seq`, fenced by `fence`. */
+/** Advance the cached sequence to `seq`, fenced by `fence` and `token`. */
 export async function advanceSequence(
   seqKey: string,
   fenceKey: string,
+  lockKey: string,
   seq: bigint,
   fence: number,
+  token: string,
   redis: Redis = getRedis(),
 ): Promise<boolean> {
-  const result = await redis.eval(ADVANCE_SEQUENCE_SCRIPT, 2, seqKey, fenceKey, seq.toString(), String(fence));
+  const result = await redis.eval(
+    ADVANCE_SEQUENCE_SCRIPT,
+    3,
+    seqKey,
+    fenceKey,
+    lockKey,
+    seq.toString(),
+    String(fence),
+    token,
+  );
   return Number(result) === 1;
+}
+
+export type ResyncResult = 'WRITTEN' | 'KEPT_HIGHER' | 'NOT_OWNER' | 'STALE_FENCE';
+
+/** Fenced, lock-checked resync of the cached sequence number (#406). */
+export async function resyncSequence(
+  k: { seq: string; fence: string; lock: string },
+  a: { token: string; fence: number; rpcSeq: bigint; mode: 'raise' | 'lower' },
+  redis: Redis = getRedis(),
+): Promise<ResyncResult> {
+  const result = Number(
+    await redis.eval(
+      RESYNC_SEQUENCE_SCRIPT,
+      3,
+      k.seq,
+      k.fence,
+      k.lock,
+      a.token,
+      String(a.fence),
+      a.rpcSeq.toString(),
+      a.mode,
+    ),
+  );
+  if (result === 1) return 'WRITTEN';
+  if (result === 0) return 'KEPT_HIGHER';
+  if (result === -1) return 'NOT_OWNER';
+  return 'STALE_FENCE';
 }

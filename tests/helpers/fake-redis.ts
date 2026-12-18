@@ -96,7 +96,27 @@ export class FakeRedis {
       }
       return 0;
     }
-    // advance-sequence script
+    if (script.includes("ARGV[4] == 'raise'")) {
+      // resync-sequence script (#406): KEYS=[seq, fence, lock], ARGV=[token, fence, rpcSeq, mode]
+      if (!this.live(keys[2]) || this.store.get(keys[2]) !== args[0]) return -1;
+      const storedFence = this.store.get(keys[1]);
+      if (storedFence && Number(storedFence) > Number(args[1])) return -2;
+      const cached = this.store.get(keys[0]);
+      if (
+        args[3] === 'raise' &&
+        cached !== undefined &&
+        (cached.length > args[2].length || (cached.length === args[2].length && cached >= args[2]))
+      ) {
+        return 0;
+      }
+      this.store.set(keys[0], args[2]);
+      this.store.set(keys[1], args[1]);
+      return 1;
+    }
+    // advance-sequence script: KEYS=[seq, fence, lock?], ARGV=[seq, fence, token?]
+    if (keys[2] !== undefined && args[2] !== undefined) {
+      if (!this.live(keys[2]) || this.store.get(keys[2]) !== args[2]) return 0;
+    }
     const stored = this.store.get(keys[1]);
     if (stored && Number(stored) > Number(args[1])) return 0;
     this.store.set(keys[0], args[0]);
@@ -106,13 +126,23 @@ export class FakeRedis {
 }
 
 /** A minimal RPC double whose getAccount returns an account at `seq`. */
-export function fakeRpc(seq: bigint): {
-  state: { seq: bigint };
-  rpc: { getAccount(account: string): Promise<Account> };
+export function fakeRpc(seq: bigint, closeTime = Math.floor(Date.now() / 1000)): {
+  state: { seq: bigint; closeTime: number; sequence: number };
+  rpc: {
+    getAccount(account: string): Promise<Account>;
+    getLatestLedger(): Promise<{ sequence: number; closeTime: number }>;
+  };
 } {
-  const state = { seq };
+  const state = { seq, closeTime, sequence: 100 };
   return {
     state,
-    rpc: { async getAccount(account: string) { return new Account(account, state.seq.toString()); } },
+    rpc: {
+      async getAccount(account: string) {
+        return new Account(account, state.seq.toString());
+      },
+      async getLatestLedger() {
+        return { sequence: state.sequence, closeTime: state.closeTime };
+      },
+    },
   };
 }

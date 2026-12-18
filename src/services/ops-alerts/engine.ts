@@ -242,6 +242,47 @@ export async function runAlertEvaluation(deps: EngineDeps = {}): Promise<Evaluat
   return { evaluated: true, failedEvaluators: locked.value.failedEvaluators, notifications: sent };
 }
 
+/**
+ * Raise an immediate operational alert outside the periodic evaluator loop
+ * (e.g. SEQUENCE_DIVERGED or REPORT_DUPLICATE_TRACE). Best-effort: never throws
+ * so callers' primary error or state transition is preserved.
+ */
+export async function raiseOpsAlert(opts: {
+  subjectType: string;
+  subjectKey: string;
+  severity: AlertLevel;
+  summary: string;
+  detail?: Record<string, unknown>;
+  now?: Date;
+  alerts?: AlertService;
+}): Promise<void> {
+  const now = opts.now ?? new Date();
+  const evaluator: Evaluator = {
+    subjectType: opts.subjectType as Evaluator['subjectType'],
+    evaluate: async () => [
+      {
+        subjectKey: opts.subjectKey,
+        bad: true,
+        severity: opts.severity,
+        summary: opts.summary,
+        detail: opts.detail,
+      },
+    ],
+  };
+  try {
+    const policy: AlertPolicy = { ...policyFromConfig(), openAfter: 1 };
+    const result = await applyObservations(prisma as unknown as Prisma.TransactionClient, [evaluator], now, policy);
+    const alerts = opts.alerts ?? new AlertService();
+    for (const n of result.notifications) {
+      await alerts.sendOps(opsAlertFor(n.incident, n.kind), n.step).catch((err) => {
+        logger.warn({ err, subjectType: opts.subjectType, subjectKey: opts.subjectKey }, 'Immediate ops alert delivery failed');
+      });
+    }
+  } catch (err) {
+    logger.warn({ err, subjectType: opts.subjectType, subjectKey: opts.subjectKey }, 'Failed to record immediate ops alert');
+  }
+}
+
 // ─── Debounced trigger ────────────────────────────────────────────────────────
 
 const DEBOUNCE_MS = 2_000;

@@ -794,8 +794,7 @@ async function attemptWrite<T>(
           return { tx, simulated, txHash, sendRes, maxTime, minTime, minResourceFee };
         } catch (err: any) {
           if (err instanceof SequenceLockLost && !sendStarted) {
-            // Aborted before send: safe to retry on a fresh sequence.
-            await ctx.resync().catch(() => undefined);
+            // Lock is gone and send did not start: never resync (#406, #409).
             throw new ChainWriteFailure(
               { class: 'TRANSIENT_RPC', txCode: null, opCode: null, contractError: null, txHash, submitted: false },
               err,
@@ -807,23 +806,27 @@ async function attemptWrite<T>(
             (err instanceof SequenceLockLost && sendStarted)
           ) {
             await crashPoint('after-send-timeout');
-            // The submission may have been applied: re-read and never rebuild it.
-            await ctx.resync().catch(() => undefined);
+            // The submission may still be in the mempool: reserve the allocated sequence (#406).
+            await ctx.reserveAllocated().catch(() => undefined);
             throw new ChainWriteFailure(
               { class: 'UNKNOWN_OUTCOME', txCode: null, opCode: null, contractError: null, txHash, submitted: true },
               err,
             );
           }
           if (err instanceof ChainWriteFailure) {
-            if (err.failure.class === 'BAD_SEQUENCE' || err.failure.class === 'UNKNOWN_OUTCOME') {
-              await ctx.resync().catch(() => undefined);
+            if (err.failure.class === 'BAD_SEQUENCE') {
+              await ctx.resync('bad-sequence');
+            } else if (err.failure.class === 'UNKNOWN_OUTCOME') {
+              await ctx.reserveAllocated().catch(() => undefined);
             }
             throw err;
           }
           if (err instanceof ChainError) throw err;
           const failure = classifyFailure({ contract, err, send: extractSendResponse(err) });
-          if (failure.class === 'BAD_SEQUENCE' || failure.class === 'UNKNOWN_OUTCOME') {
-            await ctx.resync().catch(() => undefined);
+          if (failure.class === 'BAD_SEQUENCE') {
+            await ctx.resync('bad-sequence');
+          } else if (failure.class === 'UNKNOWN_OUTCOME') {
+            await ctx.reserveAllocated().catch(() => undefined);
           }
           throw new ChainWriteFailure({ ...failure, txHash: failure.txHash ?? txHash }, err);
         }
