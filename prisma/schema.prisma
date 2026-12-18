@@ -1171,9 +1171,9 @@ model AdminOperation {
 
 /// On-chain transparency reports published by the daily job (#159).
 model TransparencyReport {
-  id             String   @id @default(uuid())
+  id             String    @id @default(uuid())
   /// UTC day, YYYY-MM-DD.
-  date           String   @unique
+  date           String    @unique
   anchorLedger   Int
   cid            String
   hash           String
@@ -1182,9 +1182,20 @@ model TransparencyReport {
   /// exact | best_effort
   consistency    String
   report         Json
-  createdAt      DateTime @default(now())
+  /// BUILT | PINNED | PUBLISHING | PUBLISHED | DRY_RUN
+  status         String    @default("BUILT")
+  /// Canonical document bytes; the resume path never recomputes.
+  bytes          Bytes
+  publishTxHash  String?
+  leaseOwner     String?
+  leaseExpiresAt DateTime? @db.Timestamptz(3)
+  periodStart    DateTime  @db.Timestamptz(3)
+  periodEnd      DateTime  @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(3)
 
   @@index([anchorLedger])
+  @@index([status])
   @@map("transparency_reports")
 }
 

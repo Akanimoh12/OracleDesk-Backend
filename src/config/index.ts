@@ -738,6 +738,7 @@ export const envObjectSchema = z
     REPORTS_ENABLED: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
     REPORT_CRON: z.string().default('10 0 * * *'),
     REPORT_MODE: z.enum(['dry-run', 'live']).default('dry-run'),
+    REPORT_LEASE_TTL_MS: z.coerce.number().int().positive().default(900_000),
     // Tolerance in 7-decimal base units before a NAV reconciliation diff forces best_effort (#299).
     REPORT_NAV_TOLERANCE_RAW: z.string().regex(/^\d+$/, 'must be a non-negative integer').default('0'),
     // On-chain treasury accounting cache TTL and max ledger skew across parallel views (#299).

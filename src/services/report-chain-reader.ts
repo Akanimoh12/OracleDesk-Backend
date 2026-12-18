@@ -50,7 +50,9 @@ export interface ReportChainReader {
   availableCapital(): Promise<bigint>;
   usdcBalance(holder: string): Promise<bigint>;
   traceCount(): Promise<bigint>;
-  getTrace(id: bigint): Promise<{ agent: string; action: string }>;
+  marketTraceCount(marketId: bigint): Promise<bigint>;
+  marketTraceAt(marketId: bigint, index: bigint): Promise<bigint>;
+  getTrace(id: bigint): Promise<{ agent: string; action: string; ipfs_cid?: string; trace_hash?: Buffer | Uint8Array; market_id?: bigint }>;
   chainEvents(from: Date, to: Date): Promise<ReportChainEventRow[]>;
   indexerCursor(): Promise<number | null>;
   previousReport(date: string): Promise<{ onChainTraceId: bigint | null; hash: string } | null>;
@@ -126,6 +128,10 @@ export function createLiveReportChainReader(): ReportChainReader {
     usdcBalance: readUsdcBalanceFromRpc,
     traceCount: async () =>
       readClients.reasoningRegistry().trace_count().then((tx) => tx.result as bigint),
+    marketTraceCount: async (marketId) =>
+      readClients.reasoningRegistry().market_trace_count({ market_id: marketId }).then((tx) => tx.result as bigint),
+    marketTraceAt: async (marketId, index) =>
+      readClients.reasoningRegistry().market_trace_at({ market_id: marketId, index }).then((tx) => tx.result as bigint),
     getTrace: getOnChainTrace,
     chainEvents: (from, to) =>
       prisma.chainEvent.findMany({
@@ -138,7 +144,7 @@ export function createLiveReportChainReader(): ReportChainReader {
     },
     previousReport: async (d) => {
       const prev = await prisma.transparencyReport.findFirst({
-        where: { date: { lt: d }, onChainTraceId: { not: null } },
+        where: { date: { lt: d }, status: 'PUBLISHED', onChainTraceId: { not: null } },
         orderBy: { date: 'desc' },
       });
       return prev ? { onChainTraceId: prev.onChainTraceId, hash: prev.hash } : null;
