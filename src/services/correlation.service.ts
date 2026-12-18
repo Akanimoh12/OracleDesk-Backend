@@ -424,7 +424,7 @@ export interface ExposurePosition {
   marketId: string;
   category: string;
   direction: Direction;
-  size: number;
+  sizeRaw: bigint;
 }
 
 /** Correlation for one pair: the snapshot's value when it has the pair, otherwise the matrix. */
@@ -454,14 +454,14 @@ export function pairCorrelation(
  */
 export function evaluateCorrelation(input: {
   proposed: { marketId: string; category: string; direction?: Direction };
-  proposedSize: number;
-  bankroll: number;
+  proposedSizeRaw: bigint;
+  bankrollRaw: bigint;
   positions: ExposurePosition[];
   snapshot: LoadedSnapshot | null;
-}): CorrelationCheckResult {
-  const { proposed, proposedSize, bankroll, positions, snapshot } = input;
+}): { adjustedSizeRaw: bigint; pairs: CorrelationPair[]; usedSnapshot: boolean; snapshotId: string | null } {
+  const { proposed, proposedSizeRaw, bankrollRaw, positions, snapshot } = input;
   const pairs: CorrelationPair[] = [];
-  let net = 0;
+  let netRaw = 0n;
   let usedSnapshot = false;
 
   for (const position of positions) {
@@ -481,7 +481,7 @@ export function evaluateCorrelation(input: {
     } else {
       effective = proposed.direction === position.direction ? rho : -rho;
     }
-    net += effective * position.size;
+    netRaw += (position.sizeRaw * BigInt(Math.round(effective * 10000))) / 10000n;
     pairs.push({
       marketIdA: proposed.marketId,
       marketIdB: position.marketId,
@@ -491,37 +491,45 @@ export function evaluateCorrelation(input: {
     });
   }
 
-  const totalCorrelatedExposure = Math.max(0, net);
-  const maxCorrelatedUsdc = bankroll * MAX_CORRELATED_EXPOSURE_PCT;
-  let adjustedPositionSize = proposedSize;
-  if (totalCorrelatedExposure + proposedSize > maxCorrelatedUsdc) {
-    adjustedPositionSize = Math.min(proposedSize, Math.max(0, maxCorrelatedUsdc - totalCorrelatedExposure));
+  const totalCorrelatedExposureRaw = netRaw > 0n ? netRaw : 0n;
+  const maxCorrelatedRaw = (bankrollRaw * BigInt(Math.floor(MAX_CORRELATED_EXPOSURE_PCT * 1000000))) / 1000000n;
+  let adjustedSizeRaw = proposedSizeRaw;
+  if (totalCorrelatedExposureRaw + proposedSizeRaw > maxCorrelatedRaw) {
+    adjustedSizeRaw = maxCorrelatedRaw > totalCorrelatedExposureRaw ? maxCorrelatedRaw - totalCorrelatedExposureRaw : 0n;
+    if (adjustedSizeRaw < 0n) adjustedSizeRaw = 0n;
     logger.info(
-      { proposedSize, adjustedPositionSize, totalCorrelatedExposure },
+      { proposedSizeRaw: proposedSizeRaw.toString(), adjustedSizeRaw: adjustedSizeRaw.toString(), totalCorrelatedExposureRaw: totalCorrelatedExposureRaw.toString() },
       'Position reduced due to correlated exposure',
     );
   }
 
   return {
-    hasCorrelatedPositions:  pairs.length > 0,
-    correlatedPairs:         pairs,
-    adjustedPositionSize:    parseFloat(adjustedPositionSize.toFixed(2)),
-    totalCorrelatedExposure: parseFloat(totalCorrelatedExposure.toFixed(2)),
-    method:                  usedSnapshot ? 'snapshot' : 'matrix',
-    snapshotId:              snapshot?.id ?? null,
+    adjustedSizeRaw,
+    pairs,
+    usedSnapshot,
+    snapshotId: snapshot?.id ?? null,
   };
 }
 
+// Cycle-scoped portfolio cache to reduce queries within a decision cycle (#512).
+let portfolioCache: { positions: ExposurePosition[]; loadedAt: number } | null = null;
+const PORTFOLIO_CACHE_MS = 30_000; // 30s within a cycle
+
+/** Clear the portfolio cache between cycles. */
+export function resetPortfolioCache(): void {
+  portfolioCache = null;
+}
+
 /**
- * Checks if adding a new position creates excessive correlated exposure.
- * Uses the latest correlation snapshot per pair and falls back to the category
- * matrix when the snapshot is missing, stale or lacks the pair. Never computes
- * correlations inline.
+ * Checks if adding a new position creates excessive correlated exposure (all units in raw base).
+ * Uses the latest correlation snapshot per pair and falls back to the category matrix when the
+ * snapshot is missing, stale or lacks the pair. Caches open positions within a cycle to avoid
+ * redundant queries. Never computes correlations inline.
  */
 export async function checkCorrelation(
   proposedMarketId: string,
-  proposedSize:     number,
-  bankroll:         number,
+  proposedSizeRaw:  bigint,
+  bankrollRaw:      bigint,
   opts: { direction?: Direction; now?: Date } = {},
 ): Promise<CorrelationCheckResult> {
   const proposedMarket = await prisma.market.findUnique({
@@ -533,31 +541,48 @@ export async function checkCorrelation(
     return {
       hasCorrelatedPositions:  false,
       correlatedPairs:         [],
-      adjustedPositionSize:    proposedSize,
-      totalCorrelatedExposure: 0,
+      adjustedPositionSize:    proposedSizeRaw,
+      totalCorrelatedExposure: 0n,
       method:                  'matrix',
       snapshotId:              null,
     };
   }
 
-  const openPositions = await prisma.position.findMany({
-    where:   { status: 'OPEN' },
-    include: { market: { select: { id: true, category: true } } },
-  });
-  const snapshot = await loadLatestSnapshot(opts.now);
+  const now = opts.now?.getTime() ?? Date.now();
+  let positions: ExposurePosition[];
+  if (!portfolioCache || now - portfolioCache.loadedAt > PORTFOLIO_CACHE_MS) {
+    const rows = await prisma.position.findMany({
+      where: { status: 'OPEN' },
+      select: { marketId: true, direction: true, costBasisRaw: true, market: { select: { id: true, category: true } } },
+    });
+    positions = rows.map((r) => ({
+      marketId: r.marketId,
+      category: r.market.category,
+      direction: r.direction as Direction,
+      sizeRaw: r.costBasisRaw,
+    }));
+    portfolioCache = { positions, loadedAt: now };
+  } else {
+    positions = portfolioCache.positions;
+  }
 
-  return evaluateCorrelation({
+  const snapshot = await loadLatestSnapshot(opts.now);
+  const result = evaluateCorrelation({
     proposed: { marketId: proposedMarketId, category: proposedMarket.category, direction: opts.direction },
-    proposedSize,
-    bankroll,
-    positions: openPositions.map((p) => ({
-      marketId: p.market.id,
-      category: p.market.category,
-      direction: p.direction,
-      size: p.size,
-    })),
+    proposedSizeRaw,
+    bankrollRaw,
+    positions,
     snapshot,
   });
+
+  return {
+    hasCorrelatedPositions: result.pairs.length > 0,
+    correlatedPairs: result.pairs,
+    adjustedPositionSize: result.adjustedSizeRaw,
+    totalCorrelatedExposure: result.adjustedSizeRaw > proposedSizeRaw ? 0n : (proposedSizeRaw - result.adjustedSizeRaw),
+    method: result.usedSnapshot ? 'snapshot' : 'matrix',
+    snapshotId: result.snapshotId,
+  };
 }
 
 /**

@@ -23,7 +23,7 @@ export interface ProviderHealth {
 export interface Router {
   complete(req: LlmRequest): Promise<LlmResult>;
   health(): Record<string, ProviderHealth>;
-  /** Provider health shared with the structured path (#218). */
+  /** Provider health shared with the structured path (#218) and across instances via Redis (#391). */
   readonly healthBook: ProviderHealthBook;
 }
 
@@ -271,6 +271,19 @@ export function createRouter(
                 await sleep(retryAfter);
                 continue;
               }
+            }
+
+            if ((normalized.kind === 'server' || normalized.kind === 'timeout') && attempt < maxAttempts) {
+              const jitteredBackoff = Math.min(
+                retryInlineMaxMs,
+                (100 * Math.pow(2, attempt - 1)) + Math.random() * 100 * Math.pow(2, attempt - 1),
+              );
+              logger.warn(
+                { provider: spec.provider, attempt, kind: normalized.kind, backoffMs: jitteredBackoff },
+                'LLM transient failure — retrying with backoff',
+              );
+              await sleep(jitteredBackoff);
+              continue;
             }
 
             if (normalized.kind === 'auth' || normalized.kind === 'invalid_request') {

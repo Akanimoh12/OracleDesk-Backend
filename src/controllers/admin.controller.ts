@@ -611,3 +611,31 @@ export async function abandonChainTransaction(req: Request, res: Response): Prom
   const id = outboxId(req);
   sendSuccess(res, await abandon(id, actor(req), outboxReason(req)));
 }
+
+// ─── LLM Canary admin endpoints (#398) ────────────────────────────────────────
+
+export async function getLlmCanary(req: Request, res: Response): Promise<void> {
+  const { getCanaryAdminView } = await import('../services/llm-canary.service');
+  const canaryView = await getCanaryAdminView();
+  sendSuccess(res, canaryView);
+}
+
+export async function setLlmModelDemotion(req: Request, res: Response): Promise<void> {
+  const parsed = z.object({
+    task: z.string().min(1),
+    provider: z.enum(['anthropic', 'gemini', 'openai']),
+    model: z.string().min(1),
+    active: z.boolean(),
+    reason: z.string().optional(),
+    ttlHours: z.number().int().min(1).max(720).optional(),
+  }).safeParse(req.body);
+
+  if (!parsed.success) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Invalid demotion input', parsed.error.flatten().fieldErrors as any);
+  }
+
+  const { setAdminModelDemotion, syncActiveDemotions } = await import('../services/llm-canary.service');
+  const result = await setAdminModelDemotion(parsed.data);
+  await syncActiveDemotions();
+  sendSuccess(res, result);
+}

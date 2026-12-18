@@ -108,24 +108,33 @@ export function loadPolicies(raw = sourceJson()): LlmPolicies {
 
 export const policies: LlmPolicies = loadPolicies();
 
-// ─── Runtime demotion overlay (#296) ─────────────────────────────────────────
+// ─── Runtime demotion overlay (#296, #398) ─────────────────────────────────────────
 
-const activeDemotions = new Map<string, Set<string>>();
+interface DemotionState {
+  key: string;
+  expiresAt: Date;
+}
+
+const activeDemotions = new Map<string, Set<DemotionState>>();
 
 function demotionKey(provider: string, model: string): string {
   return `${provider}:${model}`;
 }
 
-/** Replaces the in-memory demotion set for a task (or all tasks). */
-export function setDemotedModels(demotions: Array<{ task: string; provider: string; model: string }>): void {
+/** Replaces the in-memory demotion set for a task (or all tasks), filtering out expired demotions. */
+export function setDemotedModels(
+  demotions: Array<{ task: string; provider: string; model: string; expiresAt: Date }>,
+  now: Date = new Date(),
+): void {
   activeDemotions.clear();
   for (const d of demotions) {
+    if (d.expiresAt <= now) continue;
     let set = activeDemotions.get(d.task);
     if (!set) {
       set = new Set();
       activeDemotions.set(d.task, set);
     }
-    set.add(demotionKey(d.provider, d.model));
+    set.add({ key: demotionKey(d.provider, d.model), expiresAt: d.expiresAt });
   }
 }
 
@@ -134,14 +143,17 @@ export function setDemotedModels(demotions: Array<{ task: string; provider: stri
  * behind non-demoted fallbacks (never removed completely, so availability is
  * preserved if all models are demoted).
  */
-export function getEffectiveChain(task: LlmTask, basePolicies: LlmPolicies = policies): ModelSpec[] {
+export function getEffectiveChain(task: LlmTask, basePolicies: LlmPolicies = policies, now: Date = new Date()): ModelSpec[] {
   const chain = basePolicies[task] ?? [];
   const demoted = activeDemotions.get(task);
   if (!demoted || demoted.size === 0 || chain.length <= 1) return chain;
   const healthy: ModelSpec[] = [];
   const lowered: ModelSpec[] = [];
+  const key = demotionKey;
   for (const spec of chain) {
-    if (demoted.has(demotionKey(spec.provider, spec.model))) lowered.push(spec);
+    const demotedKey = key(spec.provider, spec.model);
+    const isDemoted = Array.from(demoted).some((d) => d.key === demotedKey && d.expiresAt > now);
+    if (isDemoted) lowered.push(spec);
     else healthy.push(spec);
   }
   return [...healthy, ...lowered];

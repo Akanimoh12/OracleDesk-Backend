@@ -220,15 +220,15 @@ export function evaluateDrift(
 
 /**
  * Loads active non-expired demotions from Postgres and updates the in-memory
- * LLM policy overlay.
+ * LLM policy overlay, respecting expiry times.
  */
 export async function syncActiveDemotions(now: Date = new Date()): Promise<number> {
   const rows = await prisma.llmModelDemotion.findMany({
-    where: { active: true, expiresAt: { gt: now } },
-    select: { task: true, provider: true, model: true },
+    where: { active: true },
+    select: { task: true, provider: true, model: true, expiresAt: true },
   });
-  setDemotedModels(rows);
-  return rows.length;
+  setDemotedModels(rows, now);
+  return rows.filter((r) => r.expiresAt > now).length;
 }
 
 /**

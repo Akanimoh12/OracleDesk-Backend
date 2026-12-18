@@ -15,6 +15,7 @@ import { startReconcileCron } from './cron/reconcile.cron';
 import { startMoneyAuditCron } from './cron/money-audit.cron';
 import { startPriceResolutionCron } from './cron/price-resolution.cron';
 import { startLlmCanaryCron } from './cron/llm-canary.cron';
+import { syncActiveDemotions } from './services/llm-canary.service';
 import { bootstrapAdminRbac, isAdminToken } from './middlewares/auth.middleware';
 import { startTraceAuditCron } from './cron/trace-audit.cron';
 import { startTracePublicationCron } from './cron/trace-publication.cron';
@@ -120,6 +121,11 @@ async function bootstrap(): Promise<void> {
   // #50: challenges must not be evicted before their TTL, and non-TTL data
   // (locks, queues) shares this Redis. Warn on a policy that evicts them.
   await checkRedisPolicy();
+
+  // #398: Sync LLM model demotions on every boot across all process roles.
+  void syncActiveDemotions().catch((err) =>
+    logger.warn({ err: err instanceof Error ? err.message : err }, 'Failed to sync LLM demotions on boot'),
+  );
 
   // Initialise the cached agent sequence before any live write can race (#36).
   if (rolePlan.startSequenceSync && config.CHAIN_EXECUTION_MODE === 'live' && config.AGENT_SECRET_KEY) {

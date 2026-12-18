@@ -299,8 +299,8 @@ export interface CorrelationPair {
 export interface CorrelationCheckResult {
   hasCorrelatedPositions: boolean;
   correlatedPairs: CorrelationPair[];
-  adjustedPositionSize: number;
-  totalCorrelatedExposure: number;
+  adjustedPositionSize: bigint;
+  totalCorrelatedExposure: bigint;
   /** 'snapshot' when at least one pair used a stored snapshot, otherwise 'matrix'. */
   method?: 'snapshot' | 'matrix';
   snapshotId?: string | null;
