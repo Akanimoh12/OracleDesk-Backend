@@ -22,6 +22,14 @@
  * write resolves; FAILED/EXPIRED outcomes thrown back to a live caller are
  * marked handled (the caller's error path is the handler), so worker-driven
  * handlers only fire for rows no caller is waiting on.
+ *
+ * Fee spend settlement (#503):
+ *   outcome            | landed | fee charged | spend
+ *   -------------------|--------|-------------|--------
+ *   SUCCESS            | yes    | feeCharged  | settle
+ *   FAILED (in ledger) | yes    | feeCharged  | settle
+ *   send ERROR         | no     | 0           | release
+ *   EXPIRED            | no     | 0           | release
  */
 import os from 'node:os';
 import { Keypair, Transaction, TransactionBuilder, rpc } from '@stellar/stellar-sdk';
@@ -43,6 +51,13 @@ import { prisma } from '../../lib/prisma';
 import { readClients, rpcServer } from './clients';
 import { contractErrorName } from './errors';
 import { FeeBumpCapExceeded, buildFeeBump, innerInclusionPerOp, planBump } from './fee-bump';
+import {
+  envelopeForLandedHash,
+  estimateFromRow,
+  feeReceiptFrom,
+  inferOpClass,
+  recordFeeReceipt,
+} from './fee-receipt';
 import { FeeSpendBudgetExceeded, releaseSpend, reserveSpend, settleLanded } from './fee-spend';
 import type { OperationClass } from './fees';
 import { decideExpiry, type ExpiryDecision } from './timebounds';
@@ -777,6 +792,65 @@ export function ledgerExpiry(
   return { ...base, decision, reason };
 }
 
+export const feeMetrics = {
+  failedFeeChargedStroops: 0n,
+};
+
+export function resetFeeMetricsForTest(): void {
+  feeMetrics.failedFeeChargedStroops = 0n;
+}
+
+export interface LandedOutcome {
+  status: 'SUCCESS' | 'FAILED';
+  hash: string;
+  resp: rpc.Api.GetSuccessfulTransactionResponse | rpc.Api.GetFailedTransactionResponse;
+}
+
+/**
+ * Decodes the actual `feeCharged` from `TransactionResult` (falling back to the
+ * declared estimate when `resultXdr` or the landed envelope is unavailable),
+ * records the `chain_fees` receipt, and settles the landed fee reservation
+ * for both `SUCCESS` and on-chain `FAILED` transactions (#503).
+ */
+export async function settleLandedFees(
+  row: ChainTransactionRow,
+  landed: LandedOutcome,
+  opts: { store?: OutboxStore; prisma?: typeof prisma } = {},
+): Promise<{ charged: bigint; source: 'RECEIPT' | 'ESTIMATE' }> {
+  const envelope = envelopeForLandedHash(row, landed.hash);
+  const opClass = inferOpClass(row);
+  const estimate = estimateFromRow(row);
+  let charged: bigint;
+  let source: 'RECEIPT' | 'ESTIMATE' = 'RECEIPT';
+  try {
+    if (!envelope) throw new Error('landed envelope unknown');
+    charged = feeReceiptFrom(landed.resp, envelope, landed.hash).feeCharged;
+  } catch (err) {
+    source = 'ESTIMATE';
+    charged = estimate.totalFee;
+    logger.warn({ err, outboxId: row.id, hash: landed.hash }, 'outbox: fee charged unavailable; settling at estimate');
+  }
+
+  await recordFeeReceipt(row, opClass, estimate, landed.resp, {
+    landedHash: landed.hash,
+    envelopeXdr: envelope,
+    prisma: opts.prisma,
+  });
+
+  await settleLanded(row, landed.hash, charged).catch((err) =>
+    logger.warn({ err, outboxId: row.id }, 'outbox: could not settle fee reservation'),
+  );
+
+  if (landed.status === 'FAILED') {
+    feeMetrics.failedFeeChargedStroops += charged;
+    logger.info(
+      { outboxId: row.id, hash: landed.hash, failedFeeChargedStroops: charged.toString() },
+      'outbox: settled failed landed transaction fee',
+    );
+  }
+  return { charged, source };
+}
+
 /** Resolves one row against chain state. Exposed for the indexer hook. */
 export async function recoverRow(
   row: ChainTransactionRow,
@@ -817,8 +891,7 @@ export async function recoverRow(
   }
 
   if (landed) {
-    const anyResp = landed.resp as { ledger?: number; returnValue?: unknown; resultXdr?: string | { toXDR(enc: string): string } };
-    const resultXdrB64 = serializeResultXdr(landed.resp);
+    const anyResp = landed.resp as { ledger?: number; returnValue?: unknown };
     if (landed.status === 'SUCCESS') {
       const value = parseReturnValue(row, anyResp.returnValue);
       const moved = await completeOutboxRow(
@@ -841,7 +914,11 @@ export async function recoverRow(
         },
       );
       if (moved) {
-        await settleLanded(row, landed.hash, BigInt((anyResp as any).feeCharged ?? (row.innerFee ?? '0'))).catch((err) => logger.warn({ err, outboxId: moved.id }, 'outbox: could not settle fee reservation'));
+        await settleLandedFees(
+          moved,
+          { status: 'SUCCESS', hash: landed.hash, resp: landed.resp as rpc.Api.GetSuccessfulTransactionResponse },
+          { store: deps.store },
+        );
         stats.resolved++;
         stats.handled++;
       }
@@ -858,8 +935,11 @@ export async function recoverRow(
         },
       );
       if (moved) {
-        // A failed transaction was applied and charged, so it settles.
-        await settleLanded(row, landed.hash, BigInt((anyResp as any).feeCharged ?? (row.innerFee ?? '0'))).catch((err) => logger.warn({ err, outboxId: moved.id }, 'outbox: could not settle failed fee reservation'));
+        await settleLandedFees(
+          moved,
+          { status: 'FAILED', hash: landed.hash, resp: landed.resp as rpc.Api.GetFailedTransactionResponse },
+          { store: deps.store },
+        );
         stats.resolved++;
         stats.handled++;
       }
@@ -1106,8 +1186,15 @@ async function bumpRow(
           },
         );
         if (moved) {
-          if (recheck.status === 'SUCCESS') await settleLanded(row, row.hash, BigInt((recheck as any).feeCharged ?? outer.fee)).catch((err) => logger.warn({ err, outboxId: row.id }, 'outbox: could not settle fee reservation'));
-          else await releaseBumpReservations(row);
+          await settleLandedFees(
+            moved,
+            {
+              status: recheck.status,
+              hash: row.hash!,
+              resp: recheck as rpc.Api.GetSuccessfulTransactionResponse | rpc.Api.GetFailedTransactionResponse,
+            },
+            { store: useCustomStore ? store : undefined },
+          );
         }
       }
     }
