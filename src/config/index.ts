@@ -275,6 +275,8 @@ export const envObjectSchema = z
 
     // ── Stellar ───────────────────────────────────────────────────────────
     STELLAR_RPC_URL: z.string().url().default('https://soroban-testnet.stellar.org'),
+    /** HTTP transport timeout (ms) applied to every rpc.Server httpClient (#409). */
+    STELLAR_RPC_TRANSPORT_TIMEOUT_MS: z.string().default('60000').transform(Number).pipe(z.number().int().min(100)),
     STELLAR_NETWORK_PASSPHRASE: z.string().default(Networks.TESTNET),
     MARKET_CORE_CONTRACT_ID: optionalContract,
     TREASURY_CONTRACT_ID: optionalContract,
@@ -375,6 +377,8 @@ export const envObjectSchema = z
     // sequence number. The TTL must cover simulate + sign + sendTransaction.
     SEQ_LOCK_TTL_MS: z.string().default('45000').transform(Number).pipe(z.number().int().min(1000)),
     SEQ_LOCK_HEARTBEAT_MS: z.string().default('15000').transform(Number).pipe(z.number().int().min(1000)),
+    /** Maximum duration (ms) a writer may keep renewing a source-account lock (#409). */
+    SEQ_LOCK_MAX_HOLD_MS: z.string().default('120000').transform(Number).pipe(z.number().int().min(1000)),
     SEQ_LOCK_WAIT_MS: z.string().default('120000').transform(Number).pipe(z.number().int().min(0)),
 
     // ── Write retry policy (#40) ──────────────────────────────────────────
@@ -1377,6 +1381,23 @@ export const envSchema = envObjectSchema
     }
     if (env.TRADER_SCAN_BUDGET_MS < env.TRADER_MARKET_DEADLINE_MS) {
       ctx.addIssue({ code: 'custom', path: ['TRADER_SCAN_BUDGET_MS'], message: 'must be >= TRADER_MARKET_DEADLINE_MS' });
+    }
+    if (env.STELLAR_RPC_TRANSPORT_TIMEOUT_MS <= env.TIMEOUT_RPC_WRITE_MS) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['STELLAR_RPC_TRANSPORT_TIMEOUT_MS'],
+        message: 'must exceed TIMEOUT_RPC_WRITE_MS so per-dependency withTimeout fires first',
+      });
+    }
+    if (
+      env.SEQ_LOCK_MAX_HOLD_MS <= env.TIMEOUT_RPC_WRITE_MS + env.TIMEOUT_RPC_READ_MS ||
+      env.SEQ_LOCK_MAX_HOLD_MS <= env.SEQ_LOCK_HEARTBEAT_MS
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['SEQ_LOCK_MAX_HOLD_MS'],
+        message: 'must exceed TIMEOUT_RPC_WRITE_MS + TIMEOUT_RPC_READ_MS and SEQ_LOCK_HEARTBEAT_MS',
+      });
     }
   });
 

@@ -692,8 +692,16 @@ async function attemptWrite<T>(
       async (ctx) => {
         let tx: AssembledTransaction<unknown>;
         try {
-          tx = await call({ fee: inclusionFee, timeoutInSeconds }, roleSigner);
-        } catch (err) {
+          tx = await withTimeout('rpc-write', () => call({ fee: inclusionFee, timeoutInSeconds }, roleSigner), {
+            signal: ctx.signal,
+          });
+        } catch (err: any) {
+          if (err instanceof TimeoutError || err?.code === 'UPSTREAM_TIMEOUT' || err instanceof SequenceLockLost) {
+            throw new ChainWriteFailure(
+              { class: 'TRANSIENT_RPC', txCode: null, opCode: null, contractError: null, txHash: null, submitted: false },
+              err,
+            );
+          }
           throw new ChainError(`${method} could not be built`, contractErrorName(contract, err), {
             method,
             cause: err instanceof Error ? err.message : String(err),
@@ -763,9 +771,11 @@ async function attemptWrite<T>(
         await crashPoint('after-signed');
 
         const sender = getTransactionSender();
+        let sendStarted = false;
         try {
           // Fence: a holder that lost its lock must never submit.
           ctx.assertHeld();
+          sendStarted = true;
           const sendRes: any = await withTimeout(
             'rpc-write',
             async () => {
@@ -774,7 +784,7 @@ async function attemptWrite<T>(
               }
               return (tx as any).send?.();
             },
-            { signal },
+            { signal: ctx.signal },
           );
           outboxRow = await acceptSend(store, outboxRow, contract, txHash, sendRes);
           await crashPoint('after-send-accepted');
@@ -783,7 +793,7 @@ async function attemptWrite<T>(
           await crashPoint('after-advance');
           return { tx, simulated, txHash, sendRes, maxTime, minTime, minResourceFee };
         } catch (err: any) {
-          if (err instanceof SequenceLockLost) {
+          if (err instanceof SequenceLockLost && !sendStarted) {
             // Aborted before send: safe to retry on a fresh sequence.
             await ctx.resync().catch(() => undefined);
             throw new ChainWriteFailure(
@@ -791,7 +801,11 @@ async function attemptWrite<T>(
               err,
             );
           }
-          if (err instanceof TimeoutError || err?.code === 'UPSTREAM_TIMEOUT') {
+          if (
+            err instanceof TimeoutError ||
+            err?.code === 'UPSTREAM_TIMEOUT' ||
+            (err instanceof SequenceLockLost && sendStarted)
+          ) {
             await crashPoint('after-send-timeout');
             // The submission may have been applied: re-read and never rebuild it.
             await ctx.resync().catch(() => undefined);

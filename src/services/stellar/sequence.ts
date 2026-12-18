@@ -47,6 +47,8 @@ export class SequenceReentrancy extends Error {
 export interface SequenceContext {
   account: Account;
   fence: number;
+  /** Aborted when `opts.signal` aborts or `maxHoldMs` is reached (#409). */
+  signal: AbortSignal;
   renew(): Promise<void>;
   /** Throws SequenceLockLost if the lock expired or was taken over. */
   assertHeld(): void;
@@ -119,7 +121,7 @@ export async function syncSequence(account: string, override: Partial<SequenceDe
 export async function withSourceAccount<T>(
   account: string,
   fn: (ctx: SequenceContext) => Promise<T>,
-  opts: { waitMs?: number; signal?: AbortSignal; deps?: Partial<SequenceDeps> } = {},
+  opts: { waitMs?: number; maxHoldMs?: number; signal?: AbortSignal; deps?: Partial<SequenceDeps> } = {},
 ): Promise<T> {
   const d = deps(opts.deps);
   const { lock, seq: seqKey, fence: fenceKey } = keys(account);
@@ -153,8 +155,24 @@ export async function withSourceAccount<T>(
   }
 
   const startedAt = d.now();
+  const maxHoldMs = opts.maxHoldMs ?? config.SEQ_LOCK_MAX_HOLD_MS;
   let lost = false;
+  const holdController = new AbortController();
+  const onParentAbort = () => holdController.abort(opts.signal?.reason);
+  if (opts.signal?.aborted) {
+    holdController.abort(opts.signal.reason);
+  } else {
+    opts.signal?.addEventListener('abort', onParentAbort, { once: true });
+  }
   const heartbeat = setInterval(() => {
+    const heldMs = d.now() - startedAt;
+    if (heldMs >= maxHoldMs) {
+      lost = true;
+      clearInterval(heartbeat);
+      logger.warn({ account, heldMs, maxHoldMs, phase: 'heartbeat' }, 'sequence: lock hold cap reached');
+      holdController.abort(new SequenceLockLost(account));
+      return;
+    }
     void renewLock(lock, handle!.token, config.SEQ_LOCK_TTL_MS, d.redis)
       .then((ok) => {
         if (!ok) lost = true;
@@ -180,7 +198,17 @@ export async function withSourceAccount<T>(
   const ctx: SequenceContext = {
     account: accountObj,
     fence: handle.fence,
+    signal: holdController.signal,
     renew: async () => {
+      const heldMs = d.now() - startedAt;
+      if (heldMs >= maxHoldMs || lost) {
+        lost = true;
+        if (!holdController.signal.aborted) {
+          logger.warn({ account, heldMs, maxHoldMs, phase: 'renew' }, 'sequence: lock hold cap reached');
+          holdController.abort(new SequenceLockLost(account));
+        }
+        return;
+      }
       const ok = await renewLock(lock, handle!.token, config.SEQ_LOCK_TTL_MS, d.redis);
       if (!ok) lost = true;
     },
@@ -201,6 +229,7 @@ export async function withSourceAccount<T>(
   try {
     return await heldAccounts.run(next, () => fn(ctx));
   } finally {
+    opts.signal?.removeEventListener('abort', onParentAbort);
     clearInterval(heartbeat);
     const heldMs = d.now() - startedAt;
     if (heldMs > 10_000) logger.warn({ account, heldMs }, 'sequence: source-account lock held for a long time');
