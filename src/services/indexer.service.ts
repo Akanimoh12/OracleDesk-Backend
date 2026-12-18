@@ -354,13 +354,14 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
           where: { id: trace.id },
           data: {
             onChainTraceId,
+            ...publicationFacts(p),
             publishTxHash: event.txHash,
             ...(innerTxHash && innerTxHash !== event.txHash ? { publishInnerTxHash: innerTxHash } : {}),
             verified: true,
           },
         });
       } else {
-        await prisma.reasoningTrace.update({ where: { id: trace.id }, data: { verified: true } });
+        await prisma.reasoningTrace.update({ where: { id: trace.id }, data: { verified: true, ...publicationFacts(p) } });
       }
       await prisma.tracePublication.updateMany({
         where: { traceId: trace.id, status: { in: ['AWAITING_MARKET', 'READY', 'SUBMITTED'] } },
@@ -416,18 +417,34 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
     });
 
     const effectiveDate = new Date(Number(effectiveFrom) * 1000);
-    // Select affected traces by ReasoningTrace.agentWallet, falling back to latest TraceAudit.agent where null
-    const directTraces = await prisma.reasoningTrace.findMany({
+    // The registry compares published_at with effective_from, so select by the
+    // on-chain facts, in raw ledger seconds (#459).
+    const published = await prisma.reasoningTrace.findMany({
       where: {
         onChainTraceId: { not: null },
-        agentWallet: agent,
-        createdAt: { gte: effectiveDate },
+        publisherAgent: agent,
+        publishedAtTs: { gte: effectiveFrom },
       },
       select: { onChainTraceId: true },
     });
+    // Traces linked before those columns existed still select by createdAt, then
+    // ReasoningTrace.agentWallet, falling back to latest TraceAudit.agent where null.
+    const directTraces = [
+      ...published,
+      ...(await prisma.reasoningTrace.findMany({
+        where: {
+          onChainTraceId: { not: null },
+          publishedAtTs: null,
+          agentWallet: agent,
+          createdAt: { gte: effectiveDate },
+        },
+        select: { onChainTraceId: true },
+      })),
+    ];
     const nullWalletTraces = await prisma.reasoningTrace.findMany({
       where: {
         onChainTraceId: { not: null },
+        publishedAtTs: null,
         agentWallet: null,
         createdAt: { gte: effectiveDate },
       },
@@ -457,6 +474,15 @@ async function applySideEffects(event: DecodedEvent): Promise<void> {
     }
     return;
   }
+}
+
+/** The on-chain publication facts carried by TracePublished (#459). */
+export function publicationFacts(p: Record<string, any>): { publisherAgent?: string; publishedAtTs?: bigint; publishedAt?: Date } {
+  const ts = p.published_at == null ? null : BigInt(String(p.published_at));
+  return {
+    ...(p.agent != null ? { publisherAgent: String(p.agent) } : {}),
+    ...(ts !== null ? { publishedAtTs: ts, publishedAt: new Date(Number(ts) * 1000) } : {}),
+  };
 }
 
 export interface PublicEvent {

@@ -339,7 +339,7 @@ export async function runMarketMakerCycle(
           ...proposal,
           initial_yes_probability: decision.pAdj,
           minimum_liquidity_usdc:  toDisplayUsdc(decision.seedRaw),
-        }, proposalProvenance, resolutionDetails, tx, corroboration?.record as Record<string, unknown> | undefined);
+        }, proposalProvenance, resolutionDetails, tx, corroboration?.record as Record<string, unknown> | undefined, groundingSignals.map((signal) => signal.signalId));
         market = await tx.market.update({ where: { id: created.id }, data: { seedPolicy: seedPolicy as object } });
         await commitReservation(reservationId, market!.id, tx);
       });

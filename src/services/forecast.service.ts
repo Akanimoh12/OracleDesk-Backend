@@ -37,6 +37,7 @@ import { meaningfulTokens, tokenOverlap } from './market-policy';
 import { activeMap, applyMap, applyMapToInterval, identityMap, type RecalibrationMap } from './recalibration.service';
 import { partitionSignals, renderUntrustedBlock, renderUntrustedRecord, sanitizeSignal, sanitizeSignalText } from './llm-guard.service';
 import { canonicalUrl } from './signal-normalize';
+import { validateResolutionSpec, type ResolutionSpecJson } from '../lib/resolution-spec';
 import {
   parseFredNumeric,
   remediateForecastSample,
@@ -44,6 +45,8 @@ import {
   type RejectedAdjustment,
 } from './citation-validator.service';
 import baseRateTable from './forecast.base-rates.json';
+import { PRICE_MODEL_NAME, priceModelForecaster } from './forecast/price-model';
+import type { ReflectorReader } from './price-resolution.service';
 import type {
   AggregatedSignal,
   AggregatedSignals,
@@ -132,6 +135,29 @@ export interface ForecastMarket {
   resolutionOracle?: string | null;
   metaUri?: string | null;
   questionHash?: string | null;
+  /** The revealed resolution spec (#458); only Reflector price specs change the forecast. */
+  resolutionSpec?: unknown;
+}
+
+/** The market's Reflector price spec as forecast input, or undefined (invalid specs are logged). */
+export function priceSpecOf(market: Pick<ForecastMarket, 'id' | 'resolutionSpec'>): ForecastInput['priceSpec'] {
+  const spec = market.resolutionSpec as Record<string, any> | null | undefined;
+  if (!spec || (spec.kind !== 'price' && spec.kind !== 'price_scaled')) return undefined;
+  try {
+    validateResolutionSpec(spec as ResolutionSpecJson);
+  } catch (err) {
+    logger.warn({ marketId: market.id, err: (err as Error).message }, 'Invalid price resolution spec; forecasting without it');
+    return undefined;
+  }
+  return {
+    kind: spec.kind,
+    reflector: spec.reflector,
+    asset: spec.asset,
+    threshold: spec.threshold,
+    ...(spec.kind === 'price_scaled' ? { thresholdDecimals: spec.thresholdDecimals } : {}),
+    direction: spec.direction,
+    maxStaleness: spec.maxStaleness,
+  };
 }
 
 export const MAX_RELEVANT_SIGNALS = 8;
@@ -200,6 +226,7 @@ export function buildForecastInput(
   questionDoc: Record<string, unknown> | null,
   now: Date,
 ): ForecastInput {
+  const priceSpec = priceSpecOf(market);
   return {
     marketId: market.id,
     question: market.question,
@@ -207,6 +234,7 @@ export function buildForecastInput(
     closeTime: market.expiryTimestamp,
     resolutionSource: market.resolutionOracle ?? null,
     questionDoc,
+    ...(priceSpec ? { priceSpec } : {}),
     signals: signals.map((s) => ({
       id: s.signalId,
       source: s.source,
@@ -577,6 +605,29 @@ export async function rankForForecast<T extends { id: string; expiryTimestamp: D
     .map((x) => x.m);
 }
 
+/**
+ * Caps the LLM's share of the ensemble on price markets (#458) by widening its
+ * sigma until its inverse-variance weight is at most `maxWeight`.
+ */
+export function capLlmWeight(members: ModelForecast[], maxWeight: number): ModelForecast[] {
+  const invVar = (m: ModelForecast): number => {
+    const p = clampP(m.p);
+    const s = Math.max(SIGMA_FLOOR, m.sigma) / (p * (1 - p));
+    return 1 / (s * s);
+  };
+  const isLlm = (m: ModelForecast) => m.model.startsWith('llm:');
+  const others = members.filter((m) => !isLlm(m));
+  if (others.length === 0 || !members.some(isLlm)) return members;
+  const a = others.reduce((acc, m) => acc + invVar(m), 0);
+  const b = members.filter(isLlm).reduce((acc, m) => acc + invVar(m), 0);
+  const maxB = (maxWeight * a) / (1 - maxWeight);
+  if (b <= maxB) return members;
+  const f = Math.sqrt(b / maxB);
+  return members.map((m) =>
+    isLlm(m) ? { ...m, sigma: Math.max(SIGMA_FLOOR, m.sigma) * f, detail: { ...m.detail, weightCapped: true, sigmaScale: round(f) } } : m,
+  );
+}
+
 // ─── Entry point ──────────────────────────────────────────────────────────────
 
 export interface MarketForecast {
@@ -597,7 +648,7 @@ export async function forecastMarket(
   market: ForecastMarket,
   agg: AggregatedSignals,
   session: ForecastSession,
-  deps: { forecasters?: Forecaster[]; cache?: ForecastCache; fetchDoc?: DocFetcher; now?: Date; recalibration?: (category: string) => Promise<RecalibrationMap> } = {},
+  deps: { forecasters?: Forecaster[]; cache?: ForecastCache; fetchDoc?: DocFetcher; now?: Date; recalibration?: (category: string) => Promise<RecalibrationMap>; priceReader?: ReflectorReader } = {},
 ): Promise<MarketForecast | null> {
   const c = deps.cache ?? cache;
   const relevant = relevantSignals(market, agg);
@@ -618,13 +669,25 @@ export async function forecastMarket(
   const now = deps.now ?? clockNow();
   const questionDoc = await loadQuestionDoc(market, deps.fetchDoc);
   const input = buildForecastInput(market, relevant, questionDoc, now);
-  const forecasters = deps.forecasters ?? [llmForecaster(session), baseRateForecaster];
+  // Price-spec markets settle from the feed, so the price model is required and
+  // the LLM is optional and down-weighted; the base-rate table has no class for them (#458).
+  const priced = input.priceSpec !== undefined;
+  const reader = priced && !deps.forecasters ? deps.priceReader ?? (await import('./price-resolution.service')).reflectorReader() : undefined;
+  const forecasters =
+    deps.forecasters ??
+    (priced && reader ? [priceModelForecaster(reader), llmForecaster(session)] : [llmForecaster(session), baseRateForecaster]);
   const results = await Promise.all(forecasters.map((f) => f.forecast(input).catch((err) => {
     logger.warn({ forecaster: f.name, marketId: market.id, err: (err as Error)?.message }, 'Forecaster failed');
     return null;
   })));
-  const members = results.filter((m): m is ModelForecast => m !== null);
-  if (!members.some((m) => m.model.startsWith('llm:'))) {
+  let members = results.filter((m): m is ModelForecast => m !== null);
+  if (priced) {
+    if (!members.some((m) => m.model === PRICE_MODEL_NAME)) {
+      logger.info({ marketId: market.id, reason: 'PRICE_MODEL_UNAVAILABLE' }, 'No price-model forecast — market not traded');
+      return null;
+    }
+    members = capLlmWeight(members, config.FORECAST_PRICE_LLM_MAX_WEIGHT);
+  } else if (!members.some((m) => m.model.startsWith('llm:'))) {
     logger.info({ marketId: market.id }, 'No LLM forecast this cycle — market not traded');
     return null;
   }
@@ -635,7 +698,8 @@ export async function forecastMarket(
     String(market.category),
     enabled,
   );
-  const ttl = config.FORECAST_CACHE_TTL_HOURS * 3600;
+  // The feed moves, so a price forecast is only reused briefly.
+  const ttl = Math.min(config.FORECAST_CACHE_TTL_HOURS * 3600, priced ? 900 : Infinity);
   await c.set(key, forecast, ttl);
   await c.markForecast(market.id, now, ttl);
   return { forecast, relevant, cached: false };
