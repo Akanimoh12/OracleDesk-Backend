@@ -449,6 +449,8 @@ export const envObjectSchema = z
     // Shape: { "trade": [{ "windowSeconds": 3600, "budget": "25000000" }] }.
     FEE_SPEND_BUDGETS_JSON: optionalString,
     FEE_SPEND_ENFORCE: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+    /** Alert threshold (0..1) for failed-transaction fee spend vs op-class budget (#503). */
+    FEE_FAILED_SPEND_ALERT_RATIO: z.string().default('0.5').transform(Number).pipe(z.number().min(0).max(1)),
     FEE_STATS_CACHE_MS: z.string().default('10000').transform(Number).pipe(z.number().int().positive()),
     FEE_STATS_MAX_AGE_MS: z.string().default('60000').transform(Number).pipe(z.number().int().positive()),
 

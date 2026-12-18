@@ -3,6 +3,7 @@ import { logger } from '../../lib/logger';
 import { prisma as defaultPrisma } from '../../lib/prisma';
 import { AlertService } from '../alerts.service';
 import { rpcServer } from './clients';
+import { feeSpendWindows } from './fee-spend';
 import { withTimeout } from '../../lib/resilience';
 
 export type OperationClass = 'market_create' | 'trade' | 'trace_publish' | 'maintenance';
@@ -283,6 +284,49 @@ export class FeeOracle {
           })
           .catch((err) => {
             logger.warn({ opClass, err: err instanceof Error ? err.message : String(err) }, 'Fee oracle: failed to send budget warning alert');
+          });
+      }
+
+      // Check failed-transaction spend share against the op-class budget (#503).
+      const windows = feeSpendWindows(opClass);
+      const windowBudget = windows.length > 0 ? windows[0].budget : budget;
+      const windowMs = windows.length > 0 ? windows[0].windowSeconds * 1000 : 24 * 60 * 60 * 1000;
+      const failedRows = await chainFeeModel.findMany({
+        where: {
+          opClass,
+          success: false,
+          createdAt: { gte: new Date(now.getTime() - windowMs) },
+        },
+        select: { feeCharged: true },
+      }) as Array<{ feeCharged?: bigint | number | string | null }>;
+      const failedSpend = failedRows.reduce((sum, r) => sum + BigInt(r.feeCharged ?? 0), 0n);
+      const failedSpendRatio = windowBudget > 0n ? Number(failedSpend) / Number(windowBudget) : 0;
+      if (windowBudget > 0n && failedSpendRatio > config.FEE_FAILED_SPEND_ALERT_RATIO) {
+        logger.warn(
+          {
+            opClass,
+            failedFeeChargedStroops: failedSpend.toString(),
+            budget: windowBudget.toString(),
+            failedSpendRatio,
+            threshold: config.FEE_FAILED_SPEND_ALERT_RATIO,
+          },
+          'Fee oracle: failed-transaction spend exceeds threshold',
+        );
+        const alerts = opts.alerts ?? new AlertService();
+        await alerts
+          .send(`FEE_FAILED_SPEND_HIGH:${opClass}:${utcDay}`, {
+            kind: 'fee_budget',
+            level: 'WARN',
+            title: `FEE_FAILED_SPEND_HIGH for ${opClass}`,
+            opClass,
+            failedFeeChargedStroops: failedSpend.toString(),
+            budget: windowBudget.toString(),
+            failedSpendRatio,
+            threshold: config.FEE_FAILED_SPEND_ALERT_RATIO,
+            detail: `Failed transactions spent ${failedSpend.toString()} stroops (${(failedSpendRatio * 100).toFixed(1)}% of ${windowBudget.toString()} budget).`,
+          })
+          .catch((err) => {
+            logger.warn({ opClass, err: err instanceof Error ? err.message : String(err) }, 'Fee oracle: failed to send FEE_FAILED_SPEND_HIGH alert');
           });
       }
     }

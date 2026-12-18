@@ -100,7 +100,14 @@ Stellar Soroban fees follow a two-part model:
 
 Overrides can be provided at boot via `FEE_POLICY_JSON`.
 
-Rolling fee spend budgets are disabled by default. Set `FEE_SPEND_ENFORCE=true` and configure `FEE_SPEND_BUDGETS_JSON` as an operation-class map of windows, for example `{"trade":[{"windowSeconds":3600,"budget":"25000000"}]}`. Reservations are held in the PostgreSQL fee-spend ledger while a transaction is in flight, settled with the charged fee, and released on failure or expiry. Advisory locks serialize reservations across API and worker instances; a budget trip pauses the affected agent with source `fee_budget`.
+Rolling fee spend budgets are disabled by default. Set `FEE_SPEND_ENFORCE=true` and configure `FEE_SPEND_BUDGETS_JSON` as an operation-class map of windows, for example `{"trade":[{"windowSeconds":3600,"budget":"25000000"}]}`. Reservations are held in the PostgreSQL fee-spend ledger while a transaction is in flight, settled at `TransactionResult.feeCharged` whenever the transaction lands (both `SUCCESS` and on-chain `FAILED`), and released only when nothing landed (`send ERROR` or `EXPIRED`). `recordFeeReceipt` persists `chain_fees` receipts for every landed outcome (upgrading `ESTIMATE` when `resultXdr` arrives), and `FEE_FAILED_SPEND_HIGH` alerts when failed-transaction spend exceeds `FEE_FAILED_SPEND_ALERT_RATIO` (default `0.5`) of the op-class budget. Advisory locks serialize reservations across API and worker instances; a budget trip pauses the affected agent with source `fee_budget`.
+
+| Outcome | Landed | Fee charged | Spend |
+| --- | --- | --- | --- |
+| `SUCCESS` | yes | `feeCharged` | settle |
+| `FAILED` (in ledger) | yes | `feeCharged` | settle |
+| `send ERROR` | no | `0` | release |
+| `EXPIRED` | no | `0` | release |
 
 **Budget Enforcement and Calibration**:
 Before any live transaction is signed, `minResourceFee` is checked against the class budget. If it exceeds the budget, execution halts immediately with `FEE_BUDGET_EXCEEDED` (carrying simulation details and no secrets). In dry-run mode, the breach is logged as a warning and simulation continues.
