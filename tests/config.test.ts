@@ -74,3 +74,17 @@ test('HEALTH_CRITICAL accepts the chain-write probes and rejects unknown names (
   assert.throws(() => loadConfig({ DATABASE_URL: 'x', HEALTH_CRITICAL: 'database,fee_payer' }), /HEALTH_CRITICAL/);
   assert.throws(() => loadConfig({ DATABASE_URL: 'x', HEALTH_CHAIN_WRITER: 'maybe' }), /HEALTH_CHAIN_WRITER/);
 });
+
+test('TRADER_SCAN_BUDGET_MS is validated against CYCLE_DEADLINE_MS and TRADER_MARKET_DEADLINE_MS (#397)', async () => {
+  const { loadConfig } = await import('../src/config');
+  assert.throws(
+    () => loadConfig({ DATABASE_URL: 'x', TRADER_SCAN_BUDGET_MS: '600000', CYCLE_DEADLINE_MS: '600000' }),
+    /TRADER_SCAN_BUDGET_MS/,
+  );
+  assert.throws(
+    () => loadConfig({ DATABASE_URL: 'x', TRADER_SCAN_BUDGET_MS: '10000', TRADER_MARKET_DEADLINE_MS: '30000' }),
+    /TRADER_SCAN_BUDGET_MS/,
+  );
+  const c = loadConfig({ DATABASE_URL: 'x', TRADER_SCAN_BUDGET_MS: '120000', TRADER_MARKET_DEADLINE_MS: '30000', CYCLE_DEADLINE_MS: '600000' });
+  assert.equal(c.TRADER_SCAN_BUDGET_MS, 120_000);
+});
