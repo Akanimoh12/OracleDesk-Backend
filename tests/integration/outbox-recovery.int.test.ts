@@ -754,3 +754,93 @@ test('two exits of one position confirmed by two recoverers at once both reduce 
     await harness.abandonContext(b);
   }
 });
+
+test('Postgres recovery lease: concurrent withRecoveryLease with Redis down runs once and fences stale writes (#389)', { skip: skipReason() }, async () => {
+  const chain = harness.fakeChain({ ledger: START_LEDGER, closeTime: wallNow() });
+  const w = ctx!;
+  const { acquireLease, assertLeaseHeld, LeaseLostError } = await import('../../src/lib/pg-lease');
+  const pg = w.prisma;
+
+  await pg.$executeRaw`DELETE FROM worker_leases WHERE name = 'outbox:recover'`;
+  const lease1 = await acquireLease('outbox:recover', 'pod-a', 30_000, pg);
+  assert.ok(lease1);
+  assert.equal(lease1.token, 1n);
+
+  const blocked = await acquireLease('outbox:recover', 'pod-b', 30_000, pg);
+  assert.equal(blocked, null);
+
+  await pg.$executeRaw`UPDATE worker_leases SET expires_at = now() - interval '1 second' WHERE name = 'outbox:recover'`;
+  const lease2 = await acquireLease('outbox:recover', 'pod-b', 30_000, pg);
+  assert.ok(lease2);
+  assert.equal(lease2.token, 2n);
+
+  await assert.rejects(
+    () => pg.$transaction((tx) => assertLeaseHeld(tx, lease1)),
+    (err: unknown) => err instanceof LeaseLostError && err.code === 'OUTBOX_LEASE_LOST',
+  );
+
+  let ran = 0;
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((r) => { releaseGate = r; });
+  await pg.$executeRaw`DELETE FROM worker_leases WHERE name = 'outbox:recover'`;
+
+  const p1 = w.outbox.withRecoveryLease(async (lease, signal) => {
+    ran++;
+    await gate;
+    await w.outbox.recoverInFlight({ ...recoverDeps(chain), lease, signal });
+  }, { ttlMs: 30_000, holder: 'worker-a', db: pg });
+
+  await new Promise((r) => setTimeout(r, 30));
+  const p2 = w.outbox.withRecoveryLease(async () => {
+    ran++;
+  }, { ttlMs: 30_000, holder: 'worker-b', db: pg });
+
+  assert.equal(await p2, false);
+  releaseGate();
+  assert.equal(await p1, true);
+  assert.equal(ran, 1);
+});
+
+test('Postgres row lease: admin recoverNow returns 409 OUTBOX_ROW_BUSY while worker holds row lease (#389)', { skip: skipReason() }, async () => {
+  const chain = harness.fakeChain({ ledger: START_LEDGER, closeTime: wallNow() });
+  const w = ctx!;
+  const admin = await import('../../src/services/outbox-admin.service');
+  const row = await w.prisma.chainTransaction.create({
+    data: {
+      kind: 'trade.buy',
+      status: 'SUBMITTED',
+      hash: 'ef'.repeat(32),
+      maxTime: BigInt(wallNow() + 600),
+      submitLedger: START_LEDGER,
+    },
+  });
+
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((r) => { releaseGate = r; });
+  const holder = w.outbox.withRowLease(row.id, async () => {
+    await gate;
+    return 'done';
+  }, { ttlMs: 30_000 });
+
+  await new Promise((r) => setTimeout(r, 30));
+  await assert.rejects(
+    () => admin.recoverNow(row.id, 'GOPERATOR', 'test busy', { server: recoverDeps(chain).server }),
+    (err: any) => err?.statusCode === 409 && err?.code === 'OUTBOX_ROW_BUSY',
+  );
+  releaseGate();
+  assert.equal(await holder, 'done');
+});
+
+test('startOutboxWorker stop awaits Postgres lease release so next worker acquires immediately (#389)', { skip: skipReason() }, async () => {
+  const chain = harness.fakeChain({ ledger: START_LEDGER, closeTime: wallNow() });
+  const w = ctx!;
+  const { acquireLease } = await import('../../src/lib/pg-lease');
+  await w.prisma.$executeRaw`DELETE FROM worker_leases WHERE name = 'outbox:recover'`;
+
+  const stop = w.outbox.startOutboxWorker({ ...recoverDeps(chain), leaseTtlMs: 60_000 });
+  await new Promise((r) => setTimeout(r, 50));
+  await stop();
+
+  const next = await acquireLease('outbox:recover', 'successor', 60_000, w.prisma);
+  assert.ok(next);
+});

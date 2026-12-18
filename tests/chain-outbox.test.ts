@@ -21,13 +21,8 @@ type Outbox = typeof import('../src/services/stellar/outbox');
 type Row = import('../src/services/stellar/outbox').ChainTransactionRow;
 import { blankRow, memoryStore } from './helpers/memory-outbox';
 
-// Row leases (#221) go to an in-memory Redis so recovery never needs a server.
-const load = async () => {
-  const outbox = await import('../src/services/stellar/outbox');
-  const { FakeRedis } = await import('./helpers/fake-redis');
-  outbox.setRowLeaseRedisForTest(new FakeRedis() as never);
-  return outbox;
-};
+// Row leases (#389) use the in-memory store in unit tests without a DB.
+const load = async () => import('../src/services/stellar/outbox');
 
 const AGENT = 'GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H';
 const NOW_SECS = 1_800_000_000;

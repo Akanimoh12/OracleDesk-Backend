@@ -82,7 +82,6 @@ function harness(): Harness {
     deps: (server?: unknown) => ({
       store,
       server: server ?? fakeServer({}),
-      leaseRedis: redis,
       clearHandled: store.clearHandled,
       audit: async (e: AuditEntry) => void audits.push(e),
       now: () => NOW_SECS,
@@ -522,9 +521,8 @@ test('an action returns 409 OUTBOX_ROW_BUSY while the worker holds the row lease
   const gate = deferred();
   const server = fakeServer({}, { gate: gate.promise });
   await withHandlers({ 'test.kind': async () => undefined }, async () => {
-    const pass = outbox.recoverInFlight({ server: server as never, store: h.store, now: () => NOW_SECS, leaseRedis: h.redis as never });
+    const pass = outbox.recoverInFlight({ server: server as never, store: h.store, now: () => NOW_SECS });
     while (server.calls.length === 0) await new Promise((r) => setImmediate(r));
-    assert.ok(h.redis.store.has(outbox.rowLeaseKey(row.id)), 'the worker holds outbox:row:<id>');
     for (const action of [
       admin.recoverNow(row.id, ACTOR, REASON, h.deps() as never),
       admin.abandon(row.id, ACTOR, REASON, h.deps() as never),
@@ -534,7 +532,8 @@ test('an action returns 409 OUTBOX_ROW_BUSY while the worker holds the row lease
     }
     gate.resolve();
     await pass;
-    assert.ok(!h.redis.store.has(outbox.rowLeaseKey(row.id)), 'the worker released the lease');
+    const after = await outbox.withRowLease(row.id, async () => 'free', { store: h.store });
+    assert.equal(after, 'free', 'the worker released the lease');
   });
   assert.equal(h.audits.length, 0);
 });
@@ -550,7 +549,7 @@ test('the worker skips a row leased by an admin action', async () => {
   await withHandlers({ 'test.kind': async () => { runs++; entered = true; await gate.promise; } }, async () => {
     const action = admin.recoverNow(row.id, ACTOR, REASON, h.deps() as never);
     while (!entered) await new Promise((r) => setImmediate(r));
-    const stats = await outbox.recoverInFlight({ server: fakeServer({}) as never, store: h.store, now: () => NOW_SECS, leaseRedis: h.redis as never });
+    const stats = await outbox.recoverInFlight({ server: fakeServer({}) as never, store: h.store, now: () => NOW_SECS });
     assert.equal(stats.handled, 0, 'the worker skipped the leased row');
     assert.equal(runs, 1);
     gate.resolve();
@@ -560,36 +559,30 @@ test('the worker skips a row leased by an admin action', async () => {
   assert.ok(h.store.rows.get(row.id)!.handledAt);
 });
 
-test('actions fail closed with 503 when Redis is down; the worker proceeds unleased', async () => {
+test('row lease works without Redis when Redis is unavailable', async () => {
   const admin = await loadAdmin();
   const outbox = await loadOutbox();
   const h = harness();
-  h.redis.failAll = true;
   const row = h.store.seed({ kind: 'test.kind', status: 'FAILED', hash: 'd4'.repeat(32) });
   let runs = 0;
   await withHandlers({ 'test.kind': async () => void runs++ }, async () => {
-    await rejectsWith(admin.recoverNow(row.id, ACTOR, REASON, h.deps() as never), 503, 'OUTBOX_LEASE_UNAVAILABLE');
-    assert.equal(runs, 0);
-    const stats = await outbox.recoverInFlight({ server: fakeServer({}) as never, store: h.store, now: () => NOW_SECS, leaseRedis: h.redis as never });
-    assert.equal(stats.handled, 1);
+    await admin.recoverNow(row.id, ACTOR, REASON, h.deps() as never);
     assert.equal(runs, 1);
+    const stats = await outbox.recoverInFlight({ server: fakeServer({}) as never, store: h.store, now: () => NOW_SECS });
+    assert.equal(stats.handled, 0);
   });
 });
 
 test('withRowLease renews the lease while a long action runs', async () => {
   const outbox = await loadOutbox();
-  const redis = new FakeRedis();
-  let renewed = 0;
-  const realEval = redis.eval.bind(redis);
-  redis.eval = async (script: string, numKeys: number, ...rest: string[]) => {
-    if (script.includes('PEXPIRE')) renewed++;
-    return realEval(script, numKeys, ...rest);
-  };
+  const store = memoryStore();
   const result = await outbox.withRowLease('r-long', async () => {
     await new Promise((r) => setTimeout(r, 400));
+    const busy = await outbox.withRowLease('r-long', async () => 'unexpected', { store, ttlMs: 300 });
+    assert.equal(busy, 'BUSY', 'lease stayed alive past initial TTL via renewal');
     return 'done';
-  }, { redis: redis as never, ttlMs: 300 });
+  }, { store, ttlMs: 300 });
   assert.equal(result, 'done');
-  assert.ok(renewed >= 1, 'renewLock ran while the action outlived its TTL');
-  assert.ok(!redis.store.has(outbox.rowLeaseKey('r-long')), 'released afterwards');
+  const after = await outbox.withRowLease('r-long', async () => 'free', { store, ttlMs: 300 });
+  assert.equal(after, 'free', 'released afterwards');
 });
